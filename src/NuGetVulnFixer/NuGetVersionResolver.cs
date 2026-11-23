@@ -23,12 +23,34 @@ public interface INuGetPackageClient
 public sealed class NuGetFeedClient : INuGetPackageClient
 {
     private readonly IReadOnlyList<SourceRepository> _repositories;
+    private readonly bool _verbose;
 
-    public NuGetFeedClient(string slnDir)
+    public NuGetFeedClient(string slnDir, string configFile = "", bool verbose = false)
     {
-        var settings = Settings.LoadDefaultSettings(slnDir);
+        _verbose = verbose;
+
+        ISettings settings;
+        if (!string.IsNullOrWhiteSpace(configFile) && File.Exists(configFile))
+        {
+            var fullPath = Path.GetFullPath(configFile);
+            settings = Settings.LoadSpecificSettings(Path.GetDirectoryName(fullPath)!, Path.GetFileName(fullPath));
+        }
+        else
+        {
+            settings = Settings.LoadDefaultSettings(slnDir);
+        }
+
         var sourceProvider = new PackageSourceProvider(settings);
         var sources = sourceProvider.LoadPackageSources().Where(s => s.IsEnabled).ToList();
+
+        if (verbose)
+        {
+            Console.WriteLine($"[NuGet] Loaded {sources.Count} package source(s):");
+            foreach (var s in sources)
+            {
+                Console.WriteLine($"  - {s.Name}: {s.Source}");
+            }
+        }
 
         var repos = new List<SourceRepository>();
         foreach (var source in sources)
@@ -63,8 +85,12 @@ public sealed class NuGetFeedClient : INuGetPackageClient
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                if (_verbose)
+                {
+                    Console.WriteLine($"[NuGet Warning] Failed to get vulnerability ranges for '{packageId}' from source '{repo.PackageSource.Name}': {ex.Message}");
+                }
             }
         }
 
@@ -90,8 +116,12 @@ public sealed class NuGetFeedClient : INuGetPackageClient
                     allVersions.Add(v);
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                if (_verbose)
+                {
+                    Console.WriteLine($"[NuGet Warning] Failed to get package versions for '{packageId}' from source '{repo.PackageSource.Name}': {ex.Message}");
+                }
             }
         }
 
@@ -119,8 +149,12 @@ public sealed class NuGetFeedClient : INuGetPackageClient
                     return info.DependencyGroups.ToList();
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                if (_verbose)
+                {
+                    Console.WriteLine($"[NuGet Warning] Failed to get dependency groups for '{packageId} {version}' from source '{repo.PackageSource.Name}': {ex.Message}");
+                }
             }
         }
 
@@ -130,6 +164,8 @@ public sealed class NuGetFeedClient : INuGetPackageClient
 
 public sealed class NuGetVersionResolver(INuGetPackageClient packageClient)
 {
+    public INuGetPackageClient PackageClient => packageClient;
+
     public async Task<VersionResolutionResult> ResolveSafeVersionAsync(
         VulnerablePackageGroup packageGroup,
         bool allowMajor,

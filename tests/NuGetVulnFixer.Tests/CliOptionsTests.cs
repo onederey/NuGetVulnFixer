@@ -101,6 +101,47 @@ public class CliOptionsTests
     }
 
     [Fact]
+    public void Parse_ConfigFileOption_ResolvesFullPath()
+    {
+        var tempSln = Path.GetTempFileName();
+        var realSln = Path.ChangeExtension(tempSln, ".sln");
+        File.Move(tempSln, realSln);
+
+        var tempConfig = Path.GetTempFileName();
+
+        try
+        {
+            var args = new[] { realSln, "--config-file", tempConfig };
+            var opts = CliOptions.Parse(args);
+
+            Assert.Equal(Path.GetFullPath(tempConfig), opts.ConfigFile);
+        }
+        finally
+        {
+            if (File.Exists(realSln)) File.Delete(realSln);
+            if (File.Exists(tempConfig)) File.Delete(tempConfig);
+        }
+    }
+
+    [Fact]
+    public void Parse_ConfigFileMissing_ThrowsFileNotFoundException()
+    {
+        var tempSln = Path.GetTempFileName();
+        var realSln = Path.ChangeExtension(tempSln, ".sln");
+        File.Move(tempSln, realSln);
+
+        try
+        {
+            var args = new[] { realSln, "--config-file", "nonexistent-nuget.config" };
+            Assert.Throws<FileNotFoundException>(() => CliOptions.Parse(args));
+        }
+        finally
+        {
+            if (File.Exists(realSln)) File.Delete(realSln);
+        }
+    }
+
+    [Fact]
     public void Parse_DirectoryWithSingleSln_ResolvesPath()
     {
         var tempDir = Path.Combine(Path.GetTempPath(), "CliTest_" + Guid.NewGuid().ToString("N"));

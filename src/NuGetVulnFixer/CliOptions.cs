@@ -9,13 +9,14 @@ public sealed record CliOptions(
     bool Verbose = false,
     IReadOnlySet<VulnerabilitySeverity>? FixLevels = null,
     bool SkipTestProjects = false,
-    bool SkipTestSolutions = false)
+    bool SkipTestSolutions = false,
+    string ConfigFile = "")
 {
     public static CliOptions Parse(string[] args)
     {
         if (args.Length == 0)
         {
-            throw new ArgumentException("No arguments provided. Usage: nuget-vuln-fixer <path-to-sln> [--dry-run] [--skip-tests] [--skip-test-projects] [--skip-test-solutions] [--fix-levels <levels...>] [--allow-major] [--report <path>] [--verbose]");
+            throw new ArgumentException("No arguments provided. Usage: nuget-vuln-fixer <path-to-sln> [--dry-run] [--skip-tests] [--skip-test-projects] [--skip-test-solutions] [--fix-levels <levels...>] [--config-file <path>] [--allow-major] [--report <path>] [--verbose]");
         }
 
         string? slnArg = null;
@@ -27,6 +28,7 @@ public sealed record CliOptions(
         HashSet<VulnerabilitySeverity>? fixLevels = null;
         bool skipTestProjects = false;
         bool skipTestSolutions = false;
+        string? configFile = null;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -74,6 +76,28 @@ public sealed record CliOptions(
             else if (arg.StartsWith("--report=", StringComparison.OrdinalIgnoreCase))
             {
                 reportPath = arg["--report=".Length..];
+            }
+            else if (arg.Equals("--config-file", StringComparison.OrdinalIgnoreCase) ||
+                     arg.Equals("--configfile", StringComparison.OrdinalIgnoreCase) ||
+                     arg.Equals("--nuget-config", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 >= args.Length || args[i + 1].StartsWith('-'))
+                {
+                    throw new ArgumentException($"Option '{arg}' requires a file path argument.");
+                }
+                configFile = args[++i];
+            }
+            else if (arg.StartsWith("--config-file=", StringComparison.OrdinalIgnoreCase))
+            {
+                configFile = arg["--config-file=".Length..];
+            }
+            else if (arg.StartsWith("--configfile=", StringComparison.OrdinalIgnoreCase))
+            {
+                configFile = arg["--configfile=".Length..];
+            }
+            else if (arg.StartsWith("--nuget-config=", StringComparison.OrdinalIgnoreCase))
+            {
+                configFile = arg["--nuget-config=".Length..];
             }
             else if (arg.Equals("--fix-levels", StringComparison.OrdinalIgnoreCase))
             {
@@ -159,6 +183,16 @@ public sealed record CliOptions(
             ? Path.Combine(Directory.GetCurrentDirectory(), "vuln-fix-report.md")
             : Path.GetFullPath(reportPath);
 
+        string resolvedConfigFile = "";
+        if (!string.IsNullOrWhiteSpace(configFile))
+        {
+            if (!File.Exists(configFile))
+            {
+                throw new FileNotFoundException($"Specified NuGet config file not found: '{configFile}'.");
+            }
+            resolvedConfigFile = Path.GetFullPath(configFile);
+        }
+
         return new CliOptions(
             resolvedSlnPath,
             dryRun,
@@ -168,7 +202,8 @@ public sealed record CliOptions(
             verbose,
             fixLevels,
             skipTestProjects,
-            skipTestSolutions);
+            skipTestSolutions,
+            resolvedConfigFile);
     }
 }
 

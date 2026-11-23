@@ -46,8 +46,11 @@ public sealed class FixOrchestrator(
     VulnerabilityScanner scanner,
     NuGetVersionResolver resolver,
     DependencyGraph dependencyGraph,
-    XmlProjectPatcher xmlPatcher)
+    XmlProjectPatcher xmlPatcher,
+    IOutdatedPackageResolver? outdatedResolver = null)
 {
+    private readonly IOutdatedPackageResolver _outdatedResolver = outdatedResolver ?? new DotnetOutdatedPackageResolver(runner);
+
     public async Task<OrchestrationSummary> RunAsync(CliOptions options, CancellationToken cancellationToken = default)
     {
         var originalSlnPath = options.SlnPath;
@@ -73,7 +76,8 @@ public sealed class FixOrchestrator(
         }
 
         // Preflight Check: restore
-        var restorePreflight = await runner.RunAsync(workingDir, $"restore \"{effectiveSlnPath}\"", cancellationToken);
+        var configArg = !string.IsNullOrWhiteSpace(options.ConfigFile) ? $" --configfile \"{options.ConfigFile}\"" : "";
+        var restorePreflight = await runner.RunAsync(workingDir, $"restore \"{effectiveSlnPath}\"{configArg}", cancellationToken);
         if (!restorePreflight.Success)
         {
             throw new InvalidOperationException($"Initial 'dotnet restore' failed before any changes:{Environment.NewLine}{FormatError(restorePreflight)}");
@@ -96,7 +100,7 @@ public sealed class FixOrchestrator(
             }
         }
 
-        var vulnerableGroups = await scanner.ScanAsync(effectiveSlnPath, cancellationToken);
+        var vulnerableGroups = await scanner.ScanAsync(effectiveSlnPath, options.ConfigFile, cancellationToken);
         if (vulnerableGroups.Count == 0)
         {
             return new OrchestrationSummary(originalSlnPath, DateTimeOffset.Now, options.DryRun, Array.Empty<PackageFixResult>());
@@ -109,6 +113,22 @@ public sealed class FixOrchestrator(
             .ToList();
 
         var results = new List<PackageFixResult>();
+
+        IReadOnlyDictionary<string, NuGetVersion> outdatedMap = new Dictionary<string, NuGetVersion>(StringComparer.OrdinalIgnoreCase);
+        if (!options.DryRun)
+        {
+            try
+            {
+                outdatedMap = await _outdatedResolver.GetOutdatedPackagesAsync(
+                    effectiveSlnPath,
+                    options.AllowMajor,
+                    options.ConfigFile,
+                    cancellationToken);
+            }
+            catch
+            {
+            }
+        }
 
         foreach (var group in orderedGroups)
         {
@@ -185,7 +205,7 @@ public sealed class FixOrchestrator(
             // If an earlier package fix already resolved this vulnerability transitively, skip redundant edits
             if (!options.DryRun && results.Any(r => r.Status == FixStatus.Fixed))
             {
-                var currentVulns = await scanner.ScanAsync(effectiveSlnPath, cancellationToken);
+                var currentVulns = await scanner.ScanAsync(effectiveSlnPath, options.ConfigFile, cancellationToken);
                 var currentGroup = currentVulns.FirstOrDefault(v => v.PackageId.Equals(effectiveGroup.PackageId, StringComparison.OrdinalIgnoreCase));
                 bool stillVulnerableInTargets = currentGroup != null && (
                     options.SkipTestProjects
@@ -278,7 +298,7 @@ public sealed class FixOrchestrator(
                     }
                 }
 
-                var (valSuccess, valError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, cancellationToken);
+                var (valSuccess, valError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, cancellationToken);
                 if (valSuccess)
                 {
                     primarySucceeded = true;
@@ -322,12 +342,14 @@ public sealed class FixOrchestrator(
 
                     foreach (var parent in parents)
                     {
-                        var (compVer, reason) = await dependencyGraph.FindCompatibleParentUpdateAsync(
+                        var compVer = await FindParentCandidateVersionAsync(
                             parent.ParentPackageId,
                             parent.CurrentVersion,
                             effectiveGroup.PackageId,
                             safeVersion,
                             occ.Framework,
+                            options,
+                            outdatedMap,
                             cancellationToken);
 
                         if (compVer != null)
@@ -346,7 +368,7 @@ public sealed class FixOrchestrator(
                         else
                         {
                             allParentsHaveFix = false;
-                            parentSkipReason = reason;
+                            parentSkipReason = $"No newer version of direct parent '{parent.ParentPackageId}' was found to resolve '{effectiveGroup.PackageId}'.";
                             break;
                         }
                     }
@@ -371,11 +393,12 @@ public sealed class FixOrchestrator(
                         }
                     }
 
-                    var (valSuccess, valError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, cancellationToken);
+                    var (valSuccess, valError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, cancellationToken);
                     if (valSuccess)
                     {
                         primarySucceeded = true;
                         var modified = snapshotManager.GetModifiedFiles(relevantXmlFiles);
+                        var updatedParentInfo = string.Join(", ", parentUpdates.Values.Select(p => $"{p.ParentId} -> {p.Version}"));
                         results.Add(new PackageFixResult(
                             effectiveGroup.PackageId,
                             effectiveGroup.MaxCurrentVersion,
@@ -389,16 +412,16 @@ public sealed class FixOrchestrator(
                             FallbackReason: null,
                             Attempt1FailureReason: null,
                             Attempt2FailureReason: null,
-                            SkipReason: null));
+                            SkipReason: $"Транзитивная зависимость устранена обновлением родительского пакета: {updatedParentInfo}"));
                     }
                     else
                     {
-                        primaryFailure = valError;
+                        primaryFailure = valError ?? "Parent package update did not resolve the vulnerability or failed validation.";
                     }
                 }
                 else
                 {
-                    primaryFailure = parentSkipReason ?? "No direct parent update within same major brings safe version.";
+                    primaryFailure = parentSkipReason ?? "No parent package update within allowed versions brings safe version.";
                 }
             }
 
@@ -433,7 +456,7 @@ public sealed class FixOrchestrator(
                                       (!hasCpm && hasNonCpm) ? FixStrategy.CsprojPin :
                                       FixStrategy.CpmPin;
 
-            var (pinSuccess, pinError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, cancellationToken);
+            var (pinSuccess, pinError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, cancellationToken);
             if (pinSuccess)
             {
                 var modified = snapshotManager.GetModifiedFiles(relevantXmlFiles);
@@ -526,23 +549,82 @@ public sealed class FixOrchestrator(
         return files.ToList();
     }
 
+    private async Task<NuGetVersion?> FindParentCandidateVersionAsync(
+        string parentPackageId,
+        NuGetVersion currentParentVersion,
+        string transitivePackageId,
+        NuGetVersion safeTransitiveVersion,
+        string projectFramework,
+        CliOptions options,
+        IReadOnlyDictionary<string, NuGetVersion> outdatedMap,
+        CancellationToken cancellationToken)
+    {
+        // 1. Priority 1: check dotnet list package --outdated (supports Azure DevOps Artifacts & private feeds via credential providers)
+        if (outdatedMap.TryGetValue(parentPackageId, out var outdatedVersion) && outdatedVersion > currentParentVersion)
+        {
+            if (options.AllowMajor || outdatedVersion.Major == currentParentVersion.Major)
+            {
+                return outdatedVersion;
+            }
+        }
+
+        // 2. Priority 2: check remote feed versions directly via packageClient
+        try
+        {
+            var allVersions = await resolver.PackageClient.GetPackageVersionsAsync(parentPackageId, cancellationToken);
+            var candidates = allVersions
+                .Where(v => !v.IsPrerelease && (options.AllowMajor || v.Major == currentParentVersion.Major) && v > currentParentVersion)
+                .OrderByDescending(v => v)
+                .ToList();
+
+            if (candidates.Count > 0)
+            {
+                return candidates[0];
+            }
+        }
+        catch
+        {
+        }
+
+        // 3. Priority 3: check nuspec dependency tree
+        var (compVer, _) = await dependencyGraph.FindCompatibleParentUpdateAsync(
+            parentPackageId,
+            currentParentVersion,
+            transitivePackageId,
+            safeTransitiveVersion,
+            projectFramework,
+            cancellationToken);
+
+        return compVer;
+    }
+
     public Task<(bool Success, string? ErrorMessage)> ValidateFixAsync(
         string slnPath,
         string packageId,
         bool skipTests,
         CancellationToken cancellationToken) =>
-        ValidateFixAsync(slnPath, packageId, skipTests, skipTestProjects: false, cancellationToken);
+        ValidateFixAsync(slnPath, packageId, skipTests, skipTestProjects: false, configFile: "", cancellationToken);
+
+    public Task<(bool Success, string? ErrorMessage)> ValidateFixAsync(
+        string slnPath,
+        string packageId,
+        bool skipTests,
+        bool skipTestProjects,
+        CancellationToken cancellationToken) =>
+        ValidateFixAsync(slnPath, packageId, skipTests, skipTestProjects, configFile: "", cancellationToken);
 
     public async Task<(bool Success, string? ErrorMessage)> ValidateFixAsync(
         string slnPath,
         string packageId,
         bool skipTests,
         bool skipTestProjects,
+        string configFile,
         CancellationToken cancellationToken)
     {
         var workingDir = Path.GetDirectoryName(slnPath)!;
+        var configArg = !string.IsNullOrWhiteSpace(configFile) ? $" --configfile \"{configFile}\"" : "";
 
-        var restoreResult = await runner.RunAsync(workingDir, $"restore \"{slnPath}\"", cancellationToken);
+        var restoreResult = await runner.RunAsync(workingDir, $"restore \"{slnPath}\"{configArg}", cancellationToken);
         if (!restoreResult.Success)
         {
             return (false, $"dotnet restore failed: {FormatError(restoreResult)}");
@@ -563,7 +645,7 @@ public sealed class FixOrchestrator(
             }
         }
 
-        var reScanGroups = await scanner.ScanAsync(slnPath, cancellationToken);
+        var reScanGroups = await scanner.ScanAsync(slnPath, configFile, cancellationToken);
         var matchingGroup = reScanGroups.FirstOrDefault(g => g.PackageId.Equals(packageId, StringComparison.OrdinalIgnoreCase));
         if (matchingGroup != null)
         {

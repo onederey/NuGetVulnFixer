@@ -48,7 +48,7 @@ dotnet test NuGetVulnFixer.sln
 ## CLI-интерфейс
 
 ```bash
-nuget-vuln-fixer <path-to-sln> [--dry-run] [--skip-tests] [--skip-test-projects] [--skip-test-solutions] [--fix-levels <levels...>] [--allow-major] [--report <path>] [--verbose]
+nuget-vuln-fixer <path-to-sln> [--dry-run] [--skip-tests] [--skip-test-projects] [--skip-test-solutions] [--fix-levels <levels...>] [--config-file <path>] [--allow-major] [--report <path>] [--verbose]
 ```
 
 ### Параметры
@@ -61,9 +61,10 @@ nuget-vuln-fixer <path-to-sln> [--dry-run] [--skip-tests] [--skip-test-projects]
 | `--skip-test-projects` | Пропускать исправление уязвимостей в тестовых проектах (`.csproj`). Тестовые проекты определяются по `<IsTestProject>`, библиотекам xUnit/NUnit/MSTest и маскам имён/папок. |
 | `--skip-test-solutions` | Пропускать всё решение, если оно содержит хотя бы один тестовый проект. |
 | `--fix-levels <levels...>` | Исправлять только уязвимости указанных уровней критичности (например: `--fix-levels Critical High Medium`). Поддерживаются синонимы (`Moderate`/`Medium`, `Crit`/`Critical` и русскоязычные аналоги). |
+| `--config-file <path>` | Явный путь к файлу конфигурации `nuget.config` для настройки источников пакетов (включая локальные и корпоративные фиды). |
 | `--allow-major` | Разрешить переход через мажорную версию при подборе безопасной версии (по умолчанию запрещён). |
 | `--report <path>` | Путь для сохранения Markdown-отчёта (по умолчанию: `vuln-fix-report.md` в текущей рабочей директории). |
-| `--verbose` | Выводить подробный вывод всех выполняемых `dotnet`-команд в консоль в реальном времени. |
+| `--verbose` | Выводить подробный вывод всех выполняемых `dotnet`-команд и диагностику подключения к фидам в реальном времени. |
 | `-h`, `--help` | Показать справочную информацию по аргументам командной строки. |
 
 ---
