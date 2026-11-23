@@ -115,19 +115,16 @@ public sealed class FixOrchestrator(
         var results = new List<PackageFixResult>();
 
         IReadOnlyDictionary<string, NuGetVersion> outdatedMap = new Dictionary<string, NuGetVersion>(StringComparer.OrdinalIgnoreCase);
-        if (!options.DryRun)
+        try
         {
-            try
-            {
-                outdatedMap = await _outdatedResolver.GetOutdatedPackagesAsync(
-                    effectiveSlnPath,
-                    options.AllowMajor,
-                    options.ConfigFile,
-                    cancellationToken);
-            }
-            catch
-            {
-            }
+            outdatedMap = await _outdatedResolver.GetOutdatedPackagesAsync(
+                effectiveSlnPath,
+                options.AllowMajor,
+                options.ConfigFile,
+                cancellationToken);
+        }
+        catch
+        {
         }
 
         foreach (var group in orderedGroups)
@@ -354,14 +351,15 @@ public sealed class FixOrchestrator(
 
                         if (compVer != null)
                         {
+                            var targetProj = !string.IsNullOrEmpty(parent.DeclaringProjectPath) ? parent.DeclaringProjectPath : occ.ProjectPath;
                             if (!parentUpdates.TryGetValue(parent.ParentPackageId, out var existing))
                             {
-                                parentUpdates[parent.ParentPackageId] = (parent.ParentPackageId, compVer, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { occ.ProjectPath });
+                                parentUpdates[parent.ParentPackageId] = (parent.ParentPackageId, compVer, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { targetProj });
                             }
                             else
                             {
                                 var higherVer = compVer > existing.Version ? compVer : existing.Version;
-                                existing.ProjectPaths.Add(occ.ProjectPath);
+                                existing.ProjectPaths.Add(targetProj);
                                 parentUpdates[parent.ParentPackageId] = (parent.ParentPackageId, higherVer, existing.ProjectPaths);
                             }
                         }
@@ -384,10 +382,20 @@ public sealed class FixOrchestrator(
                             var cpm = dependencyGraph.DetectCpm(projPath);
                             if (cpm.IsCpm && cpm.DirectoryPackagesPropsPath != null)
                             {
+                                if (!relevantXmlFiles.Contains(cpm.DirectoryPackagesPropsPath, StringComparer.OrdinalIgnoreCase))
+                                {
+                                    relevantXmlFiles.Add(cpm.DirectoryPackagesPropsPath);
+                                    snapshotManager.Capture(new[] { cpm.DirectoryPackagesPropsPath });
+                                }
                                 xmlPatcher.UpdateOrAddPackageVersion(cpm.DirectoryPackagesPropsPath, update.ParentId, update.Version.ToNormalizedString());
                             }
                             else
                             {
+                                if (!relevantXmlFiles.Contains(projPath, StringComparer.OrdinalIgnoreCase))
+                                {
+                                    relevantXmlFiles.Add(projPath);
+                                    snapshotManager.Capture(new[] { projPath });
+                                }
                                 xmlPatcher.UpdateOrAddPackageReference(projPath, update.ParentId, update.Version.ToNormalizedString());
                             }
                         }

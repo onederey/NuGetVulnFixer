@@ -13,7 +13,8 @@ public sealed record CpmProjectInfo(
 
 public sealed record DirectParentInfo(
     string ParentPackageId,
-    NuGetVersion CurrentVersion);
+    NuGetVersion CurrentVersion,
+    string? DeclaringProjectPath = null);
 
 public sealed class DependencyGraph(INuGetPackageClient packageClient)
 {
@@ -110,54 +111,174 @@ public sealed class DependencyGraph(INuGetPackageClient packageClient)
 
         if (target == null) return Array.Empty<DirectParentInfo>();
 
-        var directDepNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (lockFile.PackageSpec?.TargetFrameworks != null)
-        {
-            var tfmSpec = lockFile.PackageSpec.TargetFrameworks.FirstOrDefault(f =>
-                string.Equals(f.TargetAlias, framework, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(f.FrameworkName?.GetShortFolderName(), framework, StringComparison.OrdinalIgnoreCase));
-
-            if (tfmSpec?.Dependencies != null)
-            {
-                foreach (var dep in tfmSpec.Dependencies)
-                {
-                    directDepNames.Add(dep.Name);
-                }
-            }
-        }
-
-        if (directDepNames.Count == 0)
-        {
-            foreach (var lib in target.Libraries)
-            {
-                if (lib.Name == null) continue;
-                if (string.Equals(lib.Type, "project", StringComparison.OrdinalIgnoreCase)) continue;
-                directDepNames.Add(lib.Name);
-            }
-        }
-
         var libMap = target.Libraries
             .Where(l => !string.IsNullOrEmpty(l.Name))
             .GroupBy(l => l.Name!, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
+        // If transitivePackageId is not in target libraries, this project doesn't reference it
+        if (!libMap.ContainsKey(transitivePackageId))
+        {
+            return Array.Empty<DirectParentInfo>();
+        }
+
+        var tfmSpec = lockFile.PackageSpec?.TargetFrameworks?.FirstOrDefault(f =>
+            string.Equals(f.TargetAlias, framework, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(f.FrameworkName?.GetShortFolderName(), framework, StringComparison.OrdinalIgnoreCase));
+
+        // Map candidate entry point package ID -> declaring project path
+        var entryPoints = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+
+        // 1. Direct PackageReference of the current project
+        if (tfmSpec?.Dependencies != null)
+        {
+            foreach (var dep in tfmSpec.Dependencies)
+            {
+                if (libMap.ContainsKey(dep.Name))
+                {
+                    entryPoints[dep.Name] = projectPath;
+                }
+            }
+        }
+
+        // 2. Direct PackageReference brought via ProjectReference (type: "project")
+        var projectLibraries = target.Libraries
+            .Where(l => string.Equals(l.Type, "project", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        var projPathMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (lockFile.PackageSpec?.RestoreMetadata?.TargetFrameworks != null)
+        {
+            var rMetaTfm = lockFile.PackageSpec.RestoreMetadata.TargetFrameworks.FirstOrDefault(f =>
+                string.Equals(f.TargetAlias, framework, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(f.FrameworkName?.GetShortFolderName(), framework, StringComparison.OrdinalIgnoreCase));
+
+            if (rMetaTfm?.ProjectReferences != null)
+            {
+                foreach (var pr in rMetaTfm.ProjectReferences)
+                {
+                    if (!string.IsNullOrEmpty(pr.ProjectPath))
+                    {
+                        var fullPath = Path.IsPathRooted(pr.ProjectPath)
+                            ? pr.ProjectPath
+                            : Path.GetFullPath(Path.Combine(projectDir, pr.ProjectPath));
+                        var prName = Path.GetFileNameWithoutExtension(fullPath);
+                        projPathMap[prName] = fullPath;
+                    }
+                }
+            }
+        }
+
+        foreach (var projLib in projectLibraries)
+        {
+            string? declaringProj = null;
+            if (projLib.Name != null && projPathMap.TryGetValue(projLib.Name, out var pPath))
+            {
+                declaringProj = pPath;
+            }
+
+            foreach (var dep in projLib.Dependencies)
+            {
+                if (string.IsNullOrEmpty(dep.Id)) continue;
+                if (libMap.TryGetValue(dep.Id, out var depLib) &&
+                    string.Equals(depLib.Type, "package", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!entryPoints.ContainsKey(dep.Id))
+                    {
+                        entryPoints[dep.Id] = declaringProj;
+                    }
+                }
+            }
+        }
+
+        // 3. CPM Directory.Packages.props packages
+        var cpm = DetectCpm(projectPath);
+        if (cpm.IsCpm && cpm.DirectoryPackagesPropsPath != null && File.Exists(cpm.DirectoryPackagesPropsPath))
+        {
+            try
+            {
+                var cpmDoc = XDocument.Load(cpm.DirectoryPackagesPropsPath);
+                var cpmPackages = cpmDoc.Descendants()
+                    .Where(e => e.Name.LocalName.Equals("PackageVersion", StringComparison.OrdinalIgnoreCase) ||
+                                e.Name.LocalName.Equals("GlobalPackageReference", StringComparison.OrdinalIgnoreCase) ||
+                                e.Name.LocalName.Equals("PackageReference", StringComparison.OrdinalIgnoreCase))
+                    .Select(e => e.Attribute("Include")?.Value ?? e.Attribute("Update")?.Value)
+                    .Where(id => !string.IsNullOrEmpty(id));
+
+                foreach (var id in cpmPackages)
+                {
+                    if (id != null && libMap.TryGetValue(id, out var lib) &&
+                        string.Equals(lib.Type, "package", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!entryPoints.ContainsKey(id))
+                        {
+                            entryPoints[id] = projectPath;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // ignore XML parse issues in props
+            }
+        }
+
+        // 4. Any package in target.Libraries that has NO incoming dependencies from other packages (root entry points)
+        var packagesWithIncomingEdges = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var lib in target.Libraries)
+        {
+            if (!string.Equals(lib.Type, "package", StringComparison.OrdinalIgnoreCase)) continue;
+            foreach (var dep in lib.Dependencies)
+            {
+                if (!string.IsNullOrEmpty(dep.Id))
+                {
+                    packagesWithIncomingEdges.Add(dep.Id);
+                }
+            }
+        }
+
+        foreach (var lib in target.Libraries)
+        {
+            if (string.IsNullOrEmpty(lib.Name)) continue;
+            if (!string.Equals(lib.Type, "package", StringComparison.OrdinalIgnoreCase)) continue;
+
+            if (!packagesWithIncomingEdges.Contains(lib.Name))
+            {
+                if (!entryPoints.ContainsKey(lib.Name))
+                {
+                    entryPoints[lib.Name] = projectPath;
+                }
+            }
+        }
+
+        // 5. Fallback if still empty: all packages
+        if (entryPoints.Count == 0)
+        {
+            foreach (var lib in target.Libraries)
+            {
+                if (lib.Name == null) continue;
+                if (string.Equals(lib.Type, "project", StringComparison.OrdinalIgnoreCase)) continue;
+                entryPoints[lib.Name] = projectPath;
+            }
+        }
+
         var parents = new List<DirectParentInfo>();
 
-        foreach (var directDepName in directDepNames)
+        foreach (var (entryPackageId, declaringProj) in entryPoints)
         {
-            if (directDepName.Equals(transitivePackageId, StringComparison.OrdinalIgnoreCase))
+            if (entryPackageId.Equals(transitivePackageId, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
 
-            if (!libMap.TryGetValue(directDepName, out var directLib) || directLib.Version == null)
+            if (!libMap.TryGetValue(entryPackageId, out var directLib) || directLib.Version == null)
             {
                 continue;
             }
 
-            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { directDepName };
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { entryPackageId };
             var queue = new Queue<string>();
-            queue.Enqueue(directDepName);
+            queue.Enqueue(entryPackageId);
             bool pullsTransitive = false;
 
             while (queue.Count > 0)
@@ -186,7 +307,7 @@ public sealed class DependencyGraph(INuGetPackageClient packageClient)
 
             if (pullsTransitive)
             {
-                parents.Add(new DirectParentInfo(directLib.Name!, directLib.Version));
+                parents.Add(new DirectParentInfo(directLib.Name!, directLib.Version, declaringProj));
             }
         }
 

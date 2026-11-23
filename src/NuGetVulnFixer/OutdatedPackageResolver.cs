@@ -23,7 +23,7 @@ public sealed class DotnetOutdatedPackageResolver(IDotnetRunner runner) : IOutda
         var workingDir = Path.GetDirectoryName(slnPath)!;
         var minorFlag = allowMajor ? "" : " --highest-minor";
         var configArg = !string.IsNullOrWhiteSpace(configFile) ? $" --configfile \"{configFile}\"" : "";
-        var args = $"list \"{slnPath}\" package --outdated{minorFlag} --format json{configArg}";
+        var args = $"list \"{slnPath}\" package --outdated{minorFlag} --include-transitive --format json{configArg}";
 
         var result = await runner.RunAsync(workingDir, args, cancellationToken);
         if (!result.Success && string.IsNullOrWhiteSpace(result.StandardOutput))
@@ -66,27 +66,36 @@ public sealed class DotnetOutdatedPackageResolver(IDotnetRunner runner) : IOutda
 
                 foreach (var frameworkElem in frameworksElem.EnumerateArray())
                 {
-                    if (!frameworkElem.TryGetProperty("topLevelPackages", out var topLevelElem) ||
-                        topLevelElem.ValueKind != JsonValueKind.Array)
+                    void ExtractPackages(JsonElement elem)
                     {
-                        continue;
-                    }
-
-                    foreach (var pkgElem in topLevelElem.EnumerateArray())
-                    {
-                        var id = pkgElem.TryGetProperty("id", out var idProp) ? idProp.GetString() : null;
-                        if (string.IsNullOrWhiteSpace(id)) continue;
-
-                        var latestVerStr = pkgElem.TryGetProperty("latestVersion", out var latestProp) ? latestProp.GetString() : null;
-                        if (string.IsNullOrWhiteSpace(latestVerStr)) continue;
-
-                        if (NuGetVersion.TryParse(latestVerStr, out var latestVer))
+                        foreach (var pkgElem in elem.EnumerateArray())
                         {
-                            if (!dict.TryGetValue(id, out var existingVer) || latestVer > existingVer)
+                            var id = pkgElem.TryGetProperty("id", out var idProp) ? idProp.GetString() : null;
+                            if (string.IsNullOrWhiteSpace(id)) continue;
+
+                            var latestVerStr = pkgElem.TryGetProperty("latestVersion", out var latestProp) ? latestProp.GetString() : null;
+                            if (string.IsNullOrWhiteSpace(latestVerStr)) continue;
+
+                            if (NuGetVersion.TryParse(latestVerStr, out var latestVer))
                             {
-                                dict[id] = latestVer;
+                                if (!dict.TryGetValue(id, out var existingVer) || latestVer > existingVer)
+                                {
+                                    dict[id] = latestVer;
+                                }
                             }
                         }
+                    }
+
+                    if (frameworkElem.TryGetProperty("topLevelPackages", out var topLevelElem) &&
+                        topLevelElem.ValueKind == JsonValueKind.Array)
+                    {
+                        ExtractPackages(topLevelElem);
+                    }
+
+                    if (frameworkElem.TryGetProperty("transitivePackages", out var transitiveElem) &&
+                        transitiveElem.ValueKind == JsonValueKind.Array)
+                    {
+                        ExtractPackages(transitiveElem);
                     }
                 }
             }

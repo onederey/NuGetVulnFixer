@@ -63,6 +63,43 @@ public class OutdatedPackageResolverTests
     }
 
     [Fact]
+    public void ParseOutdatedJson_TransitivePackages_ParsesThemCorrectly()
+    {
+        var json = @"{
+  ""version"": 1,
+  ""parameters"": ""--outdated --highest-minor --include-transitive"",
+  ""projects"": [
+    {
+      ""path"": ""C:/repos/App/src/App/App.csproj"",
+      ""frameworks"": [
+        {
+          ""framework"": ""net8.0"",
+          ""topLevelPackages"": [
+            {
+              ""id"": ""TopLevelPkg"",
+              ""latestVersion"": ""1.1.0""
+            }
+          ],
+          ""transitivePackages"": [
+            {
+              ""id"": ""TransitivePkg"",
+              ""latestVersion"": ""2.3.4""
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}";
+
+        var result = DotnetOutdatedPackageResolver.ParseOutdatedJson(json);
+
+        Assert.Equal(2, result.Count);
+        Assert.Equal(NuGetVersion.Parse("1.1.0"), result["TopLevelPkg"]);
+        Assert.Equal(NuGetVersion.Parse("2.3.4"), result["TransitivePkg"]);
+    }
+
+    [Fact]
     public void ParseOutdatedJson_EmptyOrInvalidJson_ReturnsEmptyDictionary()
     {
         var empty = DotnetOutdatedPackageResolver.ParseOutdatedJson("");
