@@ -1,0 +1,109 @@
+namespace NuGetVulnFixer;
+
+public static class Program
+{
+    public static async Task<int> Main(string[] args)
+    {
+        CliOptions options;
+        try
+        {
+            options = CliOptions.Parse(args);
+        }
+        catch (HelpRequestedException)
+        {
+            PrintUsage();
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Error: {ex.Message}");
+            return 1;
+        }
+
+        try
+        {
+            var runner = new DotnetRunner(options.Verbose);
+            var scanner = new VulnerabilityScanner(runner);
+            var feedClient = new NuGetFeedClient(Path.GetDirectoryName(options.SlnPath)!);
+            var resolver = new NuGetVersionResolver(feedClient);
+            var dependencyGraph = new DependencyGraph(feedClient);
+            var xmlPatcher = new XmlProjectPatcher();
+
+            var orchestrator = new FixOrchestrator(runner, scanner, resolver, dependencyGraph, xmlPatcher);
+            var summary = await orchestrator.RunAsync(options);
+
+            PrintSummaryTable(summary);
+
+            var reportWriter = new MarkdownReportWriter();
+            var markdown = reportWriter.GenerateReport(summary);
+
+            var reportDir = Path.GetDirectoryName(options.ReportPath);
+            if (!string.IsNullOrEmpty(reportDir) && !Directory.Exists(reportDir))
+            {
+                Directory.CreateDirectory(reportDir);
+            }
+            await File.WriteAllTextAsync(options.ReportPath, markdown);
+            Console.WriteLine();
+            Console.WriteLine($"Markdown report saved to: {options.ReportPath}");
+
+            bool hasFailures = summary.Results.Any(r => r.Status is FixStatus.Failed or FixStatus.NoCompatibleFix);
+            return hasFailures ? 2 : 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine();
+            Console.Error.WriteLine($"Fatal error: {ex.Message}");
+            return 1;
+        }
+    }
+
+    private static void PrintUsage()
+    {
+        Console.WriteLine("Usage: nuget-vuln-fixer <path-to-sln> [--dry-run] [--skip-tests] [--allow-major] [--report <path>] [--verbose]");
+        Console.WriteLine();
+        Console.WriteLine("Arguments:");
+        Console.WriteLine("  <path-to-sln>    Path to .sln file or directory containing exactly one .sln file.");
+        Console.WriteLine("  --dry-run        Compute change plan and generate report without modifying files.");
+        Console.WriteLine("  --skip-tests     Run only restore and build checks, skipping dotnet test.");
+        Console.WriteLine("  --allow-major    Allow updating across major version boundaries.");
+        Console.WriteLine("  --report <path>  Path for saving the Markdown report (default: ./vuln-fix-report.md).");
+        Console.WriteLine("  --verbose        Print detailed output of dotnet commands.");
+    }
+
+    private static void PrintSummaryTable(OrchestrationSummary summary)
+    {
+        Console.WriteLine();
+        if (summary.Results.Count == 0)
+        {
+            Console.WriteLine("No vulnerable packages found in solution.");
+            return;
+        }
+
+        Console.WriteLine("-----------------------------------------------------------------------------------------");
+        Console.WriteLine(string.Format("{0,-32} | {1,-20} | {2,-14} | {3,-15}", "Package", "From -> To", "Strategy", "Result"));
+        Console.WriteLine("---------------------------------+----------------------+----------------+---------------");
+
+        foreach (var r in summary.Results)
+        {
+            var versions = r.ToVersion != null
+                ? $"{r.FromVersion} -> {r.ToVersion}"
+                : $"{r.FromVersion} -> (none)";
+
+            var resultStr = r.Status.ToString();
+            Console.WriteLine(string.Format(
+                "{0,-32} | {1,-20} | {2,-14} | {3,-15}",
+                Truncate(r.PackageId, 32),
+                Truncate(versions, 20),
+                r.Strategy.ToString(),
+                resultStr));
+        }
+
+        Console.WriteLine("-----------------------------------------------------------------------------------------");
+    }
+
+    private static string Truncate(string val, int maxLen)
+    {
+        if (val.Length <= maxLen) return val;
+        return val[..(maxLen - 3)] + "...";
+    }
+}
