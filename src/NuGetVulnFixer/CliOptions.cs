@@ -6,13 +6,16 @@ public sealed record CliOptions(
     bool SkipTests = false,
     bool AllowMajor = false,
     string ReportPath = "",
-    bool Verbose = false)
+    bool Verbose = false,
+    IReadOnlySet<VulnerabilitySeverity>? FixLevels = null,
+    bool SkipTestProjects = false,
+    bool SkipTestSolutions = false)
 {
     public static CliOptions Parse(string[] args)
     {
         if (args.Length == 0)
         {
-            throw new ArgumentException("No arguments provided. Usage: nuget-vuln-fixer <path-to-sln> [--dry-run] [--skip-tests] [--allow-major] [--report <path>] [--verbose]");
+            throw new ArgumentException("No arguments provided. Usage: nuget-vuln-fixer <path-to-sln> [--dry-run] [--skip-tests] [--skip-test-projects] [--skip-test-solutions] [--fix-levels <levels...>] [--allow-major] [--report <path>] [--verbose]");
         }
 
         string? slnArg = null;
@@ -21,6 +24,9 @@ public sealed record CliOptions(
         bool allowMajor = false;
         string? reportPath = null;
         bool verbose = false;
+        HashSet<VulnerabilitySeverity>? fixLevels = null;
+        bool skipTestProjects = false;
+        bool skipTestSolutions = false;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -36,6 +42,18 @@ public sealed record CliOptions(
             else if (arg.Equals("--skip-tests", StringComparison.OrdinalIgnoreCase))
             {
                 skipTests = true;
+            }
+            else if (arg.Equals("--skip-test-projects", StringComparison.OrdinalIgnoreCase) ||
+                     arg.Equals("--skip-tests-projects", StringComparison.OrdinalIgnoreCase) ||
+                     arg.Equals("--exclude-test-projects", StringComparison.OrdinalIgnoreCase))
+            {
+                skipTestProjects = true;
+            }
+            else if (arg.Equals("--skip-test-solutions", StringComparison.OrdinalIgnoreCase) ||
+                     arg.Equals("--skip-tests-in-solutions", StringComparison.OrdinalIgnoreCase) ||
+                     arg.Equals("--exclude-test-solutions", StringComparison.OrdinalIgnoreCase))
+            {
+                skipTestSolutions = true;
             }
             else if (arg.Equals("--allow-major", StringComparison.OrdinalIgnoreCase))
             {
@@ -56,6 +74,39 @@ public sealed record CliOptions(
             else if (arg.StartsWith("--report=", StringComparison.OrdinalIgnoreCase))
             {
                 reportPath = arg["--report=".Length..];
+            }
+            else if (arg.Equals("--fix-levels", StringComparison.OrdinalIgnoreCase))
+            {
+                var tokens = new List<string>();
+                while (i + 1 < args.Length && !args[i + 1].StartsWith('-'))
+                {
+                    tokens.Add(args[++i]);
+                }
+                if (tokens.Count == 0)
+                {
+                    throw new ArgumentException("Option '--fix-levels' requires at least one severity level.");
+                }
+                fixLevels ??= new HashSet<VulnerabilitySeverity>();
+                foreach (var token in tokens)
+                {
+                    foreach (var sev in VulnerabilitySeverityParser.ParseMultiple(token))
+                    {
+                        fixLevels.Add(sev);
+                    }
+                }
+            }
+            else if (arg.StartsWith("--fix-levels=", StringComparison.OrdinalIgnoreCase))
+            {
+                var val = arg["--fix-levels=".Length..];
+                if (string.IsNullOrWhiteSpace(val))
+                {
+                    throw new ArgumentException("Option '--fix-levels' requires at least one severity level.");
+                }
+                fixLevels ??= new HashSet<VulnerabilitySeverity>();
+                foreach (var sev in VulnerabilitySeverityParser.ParseMultiple(val))
+                {
+                    fixLevels.Add(sev);
+                }
             }
             else if (arg.StartsWith('-'))
             {
@@ -108,7 +159,16 @@ public sealed record CliOptions(
             ? Path.Combine(Directory.GetCurrentDirectory(), "vuln-fix-report.md")
             : Path.GetFullPath(reportPath);
 
-        return new CliOptions(resolvedSlnPath, dryRun, skipTests, allowMajor, reportPath, verbose);
+        return new CliOptions(
+            resolvedSlnPath,
+            dryRun,
+            skipTests,
+            allowMajor,
+            reportPath,
+            verbose,
+            fixLevels,
+            skipTestProjects,
+            skipTestSolutions);
     }
 }
 

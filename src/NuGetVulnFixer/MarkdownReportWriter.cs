@@ -36,12 +36,19 @@ public sealed class MarkdownReportWriter
         var failedPackages = summary.Results
             .Where(r => r.Status == FixStatus.Failed)
             .ToList();
+        var skippedPackages = summary.Results
+            .Where(r => r.Status == FixStatus.Skipped)
+            .ToList();
 
         sb.AppendLine("## Сводка");
         sb.AppendLine();
         sb.AppendLine($"- **Найдено уязвимых пакетов:** {totalFound}");
         sb.AppendLine($"- **{(summary.IsDryRun ? "Запланировано к исправлению" : "Успешно исправлено")}:** {fixedPackages.Count}");
         sb.AppendLine($"- **Пропущено (нет совместимого фикса):** {noFixPackages.Count}");
+        if (skippedPackages.Count > 0)
+        {
+            sb.AppendLine($"- **Пропущено (фильтры/тесты):** {skippedPackages.Count}");
+        }
         sb.AppendLine($"- **Не удалось исправить:** {failedPackages.Count}");
         sb.AppendLine();
 
@@ -76,7 +83,8 @@ public sealed class MarkdownReportWriter
 
                 if (!string.IsNullOrWhiteSpace(item.FallbackReason))
                 {
-                    sb.AppendLine($"- **Причина фолбэка с Попытки 1:** {item.FallbackReason}");
+                    var primaryName = item.IsDirect ? "прямого обновления пакета" : "обновления родительского пакета";
+                    sb.AppendLine($"- **Причина перехода к резервному закреплению (ошибка {primaryName}):** {item.FallbackReason}");
                 }
 
                 sb.AppendLine("- **Закрытые advisory:**");
@@ -110,7 +118,7 @@ public sealed class MarkdownReportWriter
             }
         }
 
-        if (noFixPackages.Count > 0 || failedPackages.Count > 0)
+        if (noFixPackages.Count > 0 || failedPackages.Count > 0 || skippedPackages.Count > 0)
         {
             sb.AppendLine("## Требуют ручного разбора");
             sb.AppendLine();
@@ -139,6 +147,30 @@ public sealed class MarkdownReportWriter
                 }
             }
 
+            if (skippedPackages.Count > 0)
+            {
+                sb.AppendLine("### Пропущено согласно параметрам запуска");
+                sb.AppendLine();
+
+                foreach (var item in skippedPackages)
+                {
+                    sb.AppendLine($"#### `{item.PackageId}` (текущая версия: `{item.FromVersion}`)");
+                    sb.AppendLine($"- **Причина пропуска:** {item.SkipReason ?? "Пропущено в соответствии с фильтрами."}");
+                    sb.AppendLine("- **Затронутые проекты:**");
+                    foreach (var proj in item.AffectedProjects)
+                    {
+                        var rel = Path.GetRelativePath(slnDir, proj).Replace('\\', '/');
+                        sb.AppendLine($"  - `{rel}`");
+                    }
+                    sb.AppendLine("- **Advisory:**");
+                    foreach (var adv in item.Advisories)
+                    {
+                        sb.AppendLine($"  - [{adv.AdvisoryUrl}]({adv.AdvisoryUrl}) ({adv.Severity})");
+                    }
+                    sb.AppendLine();
+                }
+            }
+
             if (failedPackages.Count > 0)
             {
                 sb.AppendLine("### Не удалось исправить автоматически (ошибки валидации)");
@@ -146,9 +178,10 @@ public sealed class MarkdownReportWriter
 
                 foreach (var item in failedPackages)
                 {
+                    var primaryName = item.IsDirect ? "Прямое обновление" : "Обновление родительского пакета";
                     sb.AppendLine($"#### `{item.PackageId}` (попытка обновления до: `{item.ToVersion}`)");
-                    sb.AppendLine($"- **Попытка 1 (Минимальное обновление):** {item.Attempt1FailureReason ?? "Неприменимо или пропущено"}");
-                    sb.AppendLine($"- **Попытка 2 (Pinning):** {item.Attempt2FailureReason ?? "Ошибка валидации"}");
+                    sb.AppendLine($"- **Основная стратегия ({primaryName}):** {item.Attempt1FailureReason ?? "Неприменимо или пропущено"}");
+                    sb.AppendLine($"- **Резервная стратегия (закрепление версии / Pinning):** {item.Attempt2FailureReason ?? "Ошибка валидации"}");
                     sb.AppendLine("- **Затронутые проекты:**");
                     foreach (var proj in item.AffectedProjects)
                     {

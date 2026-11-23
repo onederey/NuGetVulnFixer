@@ -22,6 +22,77 @@ public class CliOptionsTests
             Assert.True(opts.AllowMajor);
             Assert.True(opts.Verbose);
             Assert.EndsWith("custom-report.md", opts.ReportPath);
+            Assert.Null(opts.FixLevels);
+            Assert.False(opts.SkipTestProjects);
+            Assert.False(opts.SkipTestSolutions);
+        }
+        finally
+        {
+            if (File.Exists(realSln)) File.Delete(realSln);
+        }
+    }
+
+    [Fact]
+    public void Parse_FixLevelsAndTestProjectFlags_ParsedCorrectly()
+    {
+        var tempSln = Path.GetTempFileName();
+        var realSln = Path.ChangeExtension(tempSln, ".sln");
+        File.Move(tempSln, realSln);
+
+        try
+        {
+            var args = new[] { realSln, "--fix-levels", "Critical", "High", "Medium", "--skip-test-projects", "--skip-test-solutions" };
+            var opts = CliOptions.Parse(args);
+
+            Assert.NotNull(opts.FixLevels);
+            Assert.Equal(3, opts.FixLevels.Count);
+            Assert.Contains(VulnerabilitySeverity.Critical, opts.FixLevels);
+            Assert.Contains(VulnerabilitySeverity.High, opts.FixLevels);
+            Assert.Contains(VulnerabilitySeverity.Moderate, opts.FixLevels);
+            Assert.True(opts.SkipTestProjects);
+            Assert.True(opts.SkipTestSolutions);
+        }
+        finally
+        {
+            if (File.Exists(realSln)) File.Delete(realSln);
+        }
+    }
+
+    [Fact]
+    public void Parse_FixLevelsWithEqualsSignAndAliases_ParsedCorrectly()
+    {
+        var tempSln = Path.GetTempFileName();
+        var realSln = Path.ChangeExtension(tempSln, ".sln");
+        File.Move(tempSln, realSln);
+
+        try
+        {
+            var args = new[] { realSln, "--fix-levels=Moderate,Low", "--exclude-test-projects" };
+            var opts = CliOptions.Parse(args);
+
+            Assert.NotNull(opts.FixLevels);
+            Assert.Equal(2, opts.FixLevels.Count);
+            Assert.Contains(VulnerabilitySeverity.Moderate, opts.FixLevels);
+            Assert.Contains(VulnerabilitySeverity.Low, opts.FixLevels);
+            Assert.True(opts.SkipTestProjects);
+        }
+        finally
+        {
+            if (File.Exists(realSln)) File.Delete(realSln);
+        }
+    }
+
+    [Fact]
+    public void Parse_FixLevelsUnknownSeverity_ThrowsArgumentException()
+    {
+        var tempSln = Path.GetTempFileName();
+        var realSln = Path.ChangeExtension(tempSln, ".sln");
+        File.Move(tempSln, realSln);
+
+        try
+        {
+            var args = new[] { realSln, "--fix-levels", "UltraCritical" };
+            Assert.Throws<ArgumentException>(() => CliOptions.Parse(args));
         }
         finally
         {

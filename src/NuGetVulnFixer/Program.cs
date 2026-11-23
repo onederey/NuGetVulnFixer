@@ -74,15 +74,18 @@ public static class Program
 
     private static void PrintUsage()
     {
-        Console.WriteLine("Usage: nuget-vuln-fixer <path-to-sln> [--dry-run] [--skip-tests] [--allow-major] [--report <path>] [--verbose]");
+        Console.WriteLine("Usage: nuget-vuln-fixer <path-to-sln> [--dry-run] [--skip-tests] [--skip-test-projects] [--skip-test-solutions] [--fix-levels <levels...>] [--allow-major] [--report <path>] [--verbose]");
         Console.WriteLine();
         Console.WriteLine("Arguments:");
-        Console.WriteLine("  <path-to-sln>    Path to .sln file or directory containing exactly one .sln file.");
-        Console.WriteLine("  --dry-run        Compute change plan and generate report without modifying files.");
-        Console.WriteLine("  --skip-tests     Run only restore and build checks, skipping dotnet test.");
-        Console.WriteLine("  --allow-major    Allow updating across major version boundaries.");
-        Console.WriteLine("  --report <path>  Path for saving the Markdown report (default: ./vuln-fix-report.md).");
-        Console.WriteLine("  --verbose        Print detailed output of dotnet commands.");
+        Console.WriteLine("  <path-to-sln>            Path to .sln file or directory containing exactly one .sln file.");
+        Console.WriteLine("  --dry-run                Compute change plan and generate report without modifying files.");
+        Console.WriteLine("  --skip-tests             Run only restore and build checks, skipping dotnet test.");
+        Console.WriteLine("  --skip-test-projects     Skip applying fixes to test projects (.csproj).");
+        Console.WriteLine("  --skip-test-solutions    Skip processing if solution contains test projects.");
+        Console.WriteLine("  --fix-levels <levels...> Only fix specified vulnerability levels (e.g. Critical High Moderate/Medium Low).");
+        Console.WriteLine("  --allow-major            Allow updating across major version boundaries.");
+        Console.WriteLine("  --report <path>          Path for saving the Markdown report (default: ./vuln-fix-report.md).");
+        Console.WriteLine("  --verbose                Print detailed output of dotnet commands.");
     }
 
     private static void PrintSummaryTable(OrchestrationSummary summary)
@@ -111,6 +114,24 @@ public static class Program
                 Truncate(versions, 20),
                 r.Strategy.ToString(),
                 resultStr));
+        }
+
+        Console.WriteLine("-----------------------------------------------------------------------------------------");
+        Console.WriteLine();
+        Console.WriteLine("Выбранные стратегии и причины:");
+        Console.WriteLine("-----------------------------------------------------------------------------------------");
+
+        foreach (var r in summary.Results)
+        {
+            var versions = r.ToVersion != null
+                ? $"{r.FromVersion} -> {r.ToVersion}"
+                : $"{r.FromVersion} -> (none)";
+
+            Console.WriteLine($"• Пакет: {r.PackageId} ({versions})");
+            Console.WriteLine($"  Для чего:   {StrategyExplainer.GetPurpose(r)}");
+            Console.WriteLine($"  Стратегия: {StrategyExplainer.GetStrategyName(r.Strategy)} [{r.Status}]");
+            Console.WriteLine($"  Причина:   {StrategyExplainer.GetReason(r)}");
+            Console.WriteLine();
         }
 
         Console.WriteLine("-----------------------------------------------------------------------------------------");

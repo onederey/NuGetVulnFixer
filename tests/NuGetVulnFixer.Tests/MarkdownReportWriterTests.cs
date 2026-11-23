@@ -121,5 +121,45 @@ public class MarkdownReportWriterTests
         Assert.Contains("Broken.Lib", md);
         Assert.Contains("NU1107", md);
         Assert.Contains("CS0246", md);
+        Assert.Contains("Основная стратегия (Прямое обновление):", md);
+        Assert.Contains("Резервная стратегия (закрепление версии / Pinning):", md);
+        Assert.DoesNotContain("Попытка 1 (Минимальное обновление)", md);
+        Assert.DoesNotContain("Попытка 2 (Pinning)", md);
+    }
+
+    [Fact]
+    public void SkippedPackages_ReportedInSummaryAndDetails()
+    {
+        var results = new List<PackageFixResult>
+        {
+            new(
+                PackageId: "Skipped.Lib",
+                FromVersion: NuGetVersion.Parse("1.0.0"),
+                ToVersion: null,
+                IsDirect: true,
+                Status: FixStatus.Skipped,
+                Strategy: FixStrategy.None,
+                Advisories: new[] { new VulnerabilityAdvisory("Low", "https://github.com/advisories/GHSA-low") },
+                AffectedProjects: new[] { "E:/repos/MySolution/src/App/App.csproj" },
+                ModifiedFiles: Array.Empty<string>(),
+                FallbackReason: null,
+                Attempt1FailureReason: null,
+                Attempt2FailureReason: null,
+                SkipReason: "Уровень уязвимости (Low) не входит в указанный список --fix-levels (Critical, High).")
+        };
+
+        var summary = new OrchestrationSummary(
+            "E:/repos/MySolution/MySolution.sln",
+            DateTimeOffset.Parse("2026-11-23T12:00:00+03:00"),
+            IsDryRun: false,
+            Results: results);
+
+        var writer = new MarkdownReportWriter();
+        var md = writer.GenerateReport(summary);
+
+        Assert.Contains("Пропущено (фильтры/тесты):** 1", md);
+        Assert.Contains("Пропущено согласно параметрам запуска", md);
+        Assert.Contains("Skipped.Lib", md);
+        Assert.Contains("не входит в указанный список --fix-levels", md);
     }
 }
