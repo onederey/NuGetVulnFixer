@@ -105,21 +105,23 @@ public class FixOrchestratorTests
             runner.EnqueueSuccess();
             // 2. Preflight build
             runner.EnqueueSuccess();
-
-            // 3. Attempt 1 (ParentUpdate):
-            // 3a. restore
+            // 3. Preflight test
             runner.EnqueueSuccess();
-            // 3b. build
-            runner.EnqueueSuccess();
-            // 3c. test -> FAILS!
-            runner.EnqueueFailure("error: Test 'TestFoo' failed with assertion error");
 
-            // 4. Attempt 2 (CpmPin fallback):
+            // 4. Attempt 1 (ParentUpdate):
             // 4a. restore
             runner.EnqueueSuccess();
             // 4b. build
             runner.EnqueueSuccess();
-            // 4c. test -> SUCCEEDS!
+            // 4c. test -> FAILS!
+            runner.EnqueueFailure("error: Test 'TestFoo' failed with assertion error");
+
+            // 5. Attempt 2 (CpmPin fallback):
+            // 5a. restore
+            runner.EnqueueSuccess();
+            // 5b. build
+            runner.EnqueueSuccess();
+            // 5c. test -> SUCCEEDS!
             runner.EnqueueSuccess();
 
             var pkgClient = new TestNuGetPackageClient();
@@ -219,7 +221,8 @@ public class FixOrchestratorTests
             File.WriteAllText(projPath, originalProjContent);
 
             var runner = new TestDotnetRunner();
-            // Preflight restore and build
+            // Preflight restore, build, and test
+            runner.EnqueueSuccess();
             runner.EnqueueSuccess();
             runner.EnqueueSuccess();
 
@@ -299,6 +302,194 @@ public class FixOrchestratorTests
             var finalProjContent = File.ReadAllText(projPath);
             Assert.Contains("Version=\"1.0.0\"", finalProjContent); // PkgA rolled back
             Assert.Contains("Version=\"2.1.0\"", finalProjContent); // PkgB updated
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ParentUpdate_InMultiProjectSolution_UpdatesAllReferencingProjects()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "FixOrchMultiProj_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var slnPath = Path.Combine(tempDir, "Test.sln");
+            File.WriteAllText(slnPath, "");
+
+            var proj1Path = Path.Combine(tempDir, "Proj1.csproj");
+            File.WriteAllText(proj1Path, "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"ParentPkg\" Version=\"1.0.0\" /></ItemGroup></Project>");
+
+            var proj2Path = Path.Combine(tempDir, "Proj2.csproj");
+            File.WriteAllText(proj2Path, "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"ParentPkg\" Version=\"1.0.0\" /></ItemGroup></Project>");
+
+            var proj1Obj = Path.Combine(tempDir, "obj1");
+            Directory.CreateDirectory(proj1Obj);
+            var proj2Obj = Path.Combine(tempDir, "obj2");
+            Directory.CreateDirectory(proj2Obj);
+
+            // Assets JSON for Proj1 and Proj2
+            string CreateAssets(string projPath) => @"{
+  ""version"": 3,
+  ""targets"": {
+    ""net8.0"": {
+      ""ParentPkg/1.0.0"": { ""type"": ""package"", ""dependencies"": { ""TransitivePkg"": ""1.0.0"" } },
+      ""TransitivePkg/1.0.0"": { ""type"": ""package"" }
+    }
+  },
+  ""libraries"": {
+    ""ParentPkg/1.0.0"": { ""type"": ""package"" },
+    ""TransitivePkg/1.0.0"": { ""type"": ""package"" }
+  },
+  ""project"": {
+    ""version"": ""1.0.0"",
+    ""restore"": { ""projectUniqueName"": """ + projPath.Replace('\\', '/') + @""", ""projectName"": ""Proj"", ""projectPath"": """ + projPath.Replace('\\', '/') + @""" },
+    ""frameworks"": { ""net8.0"": { ""dependencies"": { ""ParentPkg"": { ""target"": ""Package"", ""version"": ""[1.0.0, )"" } } } }
+  }
+}";
+            var proj1Dir = Path.GetDirectoryName(proj1Path)!;
+            var objDir = Path.Combine(proj1Dir, "obj");
+            Directory.CreateDirectory(objDir);
+            File.WriteAllText(Path.Combine(objDir, "project.assets.json"), CreateAssets(proj1Path));
+
+            var runner = new TestDotnetRunner();
+            // Preflight restore, build, test
+            runner.EnqueueSuccess();
+            runner.EnqueueSuccess();
+            runner.EnqueueSuccess();
+
+            // Attempt 1 (ParentUpdate): restore, build, test
+            runner.EnqueueSuccess();
+            runner.EnqueueSuccess();
+            runner.EnqueueSuccess();
+
+            var pkgClient = new TestNuGetPackageClient();
+            pkgClient.PackageVersions["TransitivePkg"] = new List<NuGetVersion> { NuGetVersion.Parse("1.0.0"), NuGetVersion.Parse("1.0.5") };
+            pkgClient.PackageVersions["ParentPkg"] = new List<NuGetVersion> { NuGetVersion.Parse("1.0.0"), NuGetVersion.Parse("1.1.0") };
+            pkgClient.DependencyGroups[( "ParentPkg", NuGetVersion.Parse("1.1.0") )] = new List<NuGet.Packaging.PackageDependencyGroup>
+            {
+                new NuGet.Packaging.PackageDependencyGroup(
+                    NuGet.Frameworks.NuGetFramework.ParseFolder("net8.0"),
+                    new[] { new NuGet.Packaging.Core.PackageDependency("TransitivePkg", VersionRange.Parse("[1.0.5, )")) })
+            };
+
+            var scannerRunner = new TestDotnetRunner();
+            var scanJson = @"
+            {
+                ""projects"": [
+                    {
+                        ""path"": """ + proj1Path.Replace('\\', '/') + @""",
+                        ""frameworks"": [ { ""framework"": ""net8.0"", ""transitivePackages"": [ { ""id"": ""TransitivePkg"", ""resolvedVersion"": ""1.0.0"" } ] } ]
+                    },
+                    {
+                        ""path"": """ + proj2Path.Replace('\\', '/') + @""",
+                        ""frameworks"": [ { ""framework"": ""net8.0"", ""transitivePackages"": [ { ""id"": ""TransitivePkg"", ""resolvedVersion"": ""1.0.0"" } ] } ]
+                    }
+                ]
+            }";
+            scannerRunner.Enqueue(_ => new ProcessResult(0, scanJson, ""));
+            // Post fix scan: no vulns
+            scannerRunner.Enqueue(_ => new ProcessResult(0, "{\"projects\":[]}", ""));
+
+            var scanner = new VulnerabilityScanner(scannerRunner);
+            var resolver = new NuGetVersionResolver(pkgClient);
+            var depGraph = new DependencyGraph(pkgClient);
+            var xmlPatcher = new XmlProjectPatcher();
+
+            var orchestrator = new FixOrchestrator(runner, scanner, resolver, depGraph, xmlPatcher);
+            var options = new CliOptions(slnPath, DryRun: false, SkipTests: false);
+
+            var summary = await orchestrator.RunAsync(options);
+
+            Assert.Single(summary.Results);
+            Assert.Equal(FixStatus.Fixed, summary.Results[0].Status);
+            Assert.Equal(FixStrategy.ParentUpdate, summary.Results[0].Strategy);
+
+            // Verify BOTH Proj1 and Proj2 were updated to ParentPkg 1.1.0!
+            Assert.Contains("Version=\"1.1.0\"", File.ReadAllText(proj1Path));
+            Assert.Contains("Version=\"1.1.0\"", File.ReadAllText(proj2Path));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task SolutionWithShproj_IsSanitizedDuringOrchestration_AndOriginalSlnUntouched()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "FixOrchShproj_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var slnPath = Path.Combine(tempDir, "MySolution.sln");
+            var originalSlnContent = string.Join("\r\n", new[]
+            {
+                "Microsoft Visual Studio Solution File, Format Version 12.00",
+                "Project(\"{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}\") = \"App\", \"App.csproj\", \"{11111111-1111-1111-1111-111111111111}\"",
+                "EndProject",
+                "Project(\"{D954291E-2A0B-460D-934E-DC6B0785DB48}\") = \"WebApi\", \"WebApi.shproj\", \"{22222222-2222-2222-2222-222222222222}\"",
+                "EndProject",
+                "Global",
+                "EndGlobal"
+            });
+            File.WriteAllText(slnPath, originalSlnContent);
+
+            var projPath = Path.Combine(tempDir, "App.csproj");
+            File.WriteAllText(projPath, "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"PkgA\" Version=\"1.0.0\" /></ItemGroup></Project>");
+
+            string? slnPathSeenByRunner = null;
+            var runner = new TestDotnetRunner();
+            runner.Enqueue(args =>
+            {
+                // Capture the sln argument passed to dotnet restore
+                var parts = args.Split('"', StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length > 1) slnPathSeenByRunner = parts[1];
+                return new ProcessResult(0, "OK", "");
+            });
+            runner.EnqueueSuccess(); // build
+            runner.EnqueueSuccess(); // test
+
+            // Fix PkgA: restore, build, test
+            runner.EnqueueSuccess();
+            runner.EnqueueSuccess();
+            runner.EnqueueSuccess();
+
+            var pkgClient = new TestNuGetPackageClient();
+            pkgClient.PackageVersions["PkgA"] = new List<NuGetVersion> { NuGetVersion.Parse("1.0.0"), NuGetVersion.Parse("1.0.5") };
+
+            var scannerRunner = new TestDotnetRunner();
+            var scanJson = @"{ ""projects"": [ { ""path"": """ + projPath.Replace('\\', '/') + @""", ""frameworks"": [ { ""framework"": ""net8.0"", ""topLevelPackages"": [ { ""id"": ""PkgA"", ""resolvedVersion"": ""1.0.0"" } ] } ] } ] }";
+            scannerRunner.Enqueue(_ => new ProcessResult(0, scanJson, ""));
+            scannerRunner.Enqueue(_ => new ProcessResult(0, "{\"projects\":[]}", ""));
+
+            var scanner = new VulnerabilityScanner(scannerRunner);
+            var resolver = new NuGetVersionResolver(pkgClient);
+            var depGraph = new DependencyGraph(pkgClient);
+            var xmlPatcher = new XmlProjectPatcher();
+
+            var orchestrator = new FixOrchestrator(runner, scanner, resolver, depGraph, xmlPatcher);
+            var options = new CliOptions(slnPath, DryRun: false, SkipTests: false);
+
+            var summary = await orchestrator.RunAsync(options);
+
+            Assert.Single(summary.Results);
+            Assert.Equal(FixStatus.Fixed, summary.Results[0].Status);
+
+            // 1. Verify runner was called with the temporary sanitized .sln (NOT the original .sln)
+            Assert.NotNull(slnPathSeenByRunner);
+            Assert.NotEqual(slnPath, slnPathSeenByRunner);
+            Assert.Contains(".tmp_MySolution_", slnPathSeenByRunner);
+
+            // 2. Verify temporary sanitized .sln was cleaned up and deleted
+            Assert.False(File.Exists(slnPathSeenByRunner));
+
+            // 3. Verify original .sln file on disk was NOT touched or modified
+            Assert.Equal(originalSlnContent, File.ReadAllText(slnPath));
         }
         finally
         {

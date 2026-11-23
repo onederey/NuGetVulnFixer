@@ -238,8 +238,7 @@ public sealed class DependencyGraph(INuGetPackageClient packageClient)
             var dep = matchedGroup.Packages.FirstOrDefault(p => p.Id.Equals(transitivePackageId, StringComparison.OrdinalIgnoreCase));
             if (dep != null)
             {
-                if (dep.VersionRange.Satisfies(safeTransitiveVersion) ||
-                    (dep.VersionRange.MinVersion != null && dep.VersionRange.MinVersion >= safeTransitiveVersion))
+                if (dep.VersionRange.MinVersion != null && dep.VersionRange.MinVersion >= safeTransitiveVersion)
                 {
                     return (candidate, null);
                 }

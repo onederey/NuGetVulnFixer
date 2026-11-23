@@ -20,6 +20,15 @@ public static class Program
             return 1;
         }
 
+        using var cts = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) =>
+        {
+            e.Cancel = true;
+            Console.WriteLine();
+            Console.WriteLine("Cancellation requested. Cleaning up...");
+            cts.Cancel();
+        };
+
         try
         {
             var runner = new DotnetRunner(options.Verbose);
@@ -30,7 +39,7 @@ public static class Program
             var xmlPatcher = new XmlProjectPatcher();
 
             var orchestrator = new FixOrchestrator(runner, scanner, resolver, dependencyGraph, xmlPatcher);
-            var summary = await orchestrator.RunAsync(options);
+            var summary = await orchestrator.RunAsync(options, cts.Token);
 
             PrintSummaryTable(summary);
 
@@ -42,12 +51,18 @@ public static class Program
             {
                 Directory.CreateDirectory(reportDir);
             }
-            await File.WriteAllTextAsync(options.ReportPath, markdown);
+            await File.WriteAllTextAsync(options.ReportPath, markdown, cts.Token);
             Console.WriteLine();
             Console.WriteLine($"Markdown report saved to: {options.ReportPath}");
 
             bool hasFailures = summary.Results.Any(r => r.Status is FixStatus.Failed or FixStatus.NoCompatibleFix);
             return hasFailures ? 2 : 0;
+        }
+        catch (OperationCanceledException)
+        {
+            Console.Error.WriteLine();
+            Console.Error.WriteLine("Execution was cancelled by the user.");
+            return 130;
         }
         catch (Exception ex)
         {

@@ -30,7 +30,9 @@ public sealed class DotnetRunner(bool verbose = false, TimeSpan? timeout = null)
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
-            CreateNoWindow = true
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
         };
 
         using var process = new Process { StartInfo = psi };
@@ -48,7 +50,7 @@ public sealed class DotnetRunner(bool verbose = false, TimeSpan? timeout = null)
 
             return new ProcessResult(process.ExitCode, stdoutBuilder.ToString(), stderrBuilder.ToString(), TimedOut: false);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
             try
             {
@@ -56,6 +58,11 @@ public sealed class DotnetRunner(bool verbose = false, TimeSpan? timeout = null)
             }
             catch
             {
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
 
             return new ProcessResult(-1, stdoutBuilder.ToString(), stderrBuilder.ToString(), TimedOut: true);

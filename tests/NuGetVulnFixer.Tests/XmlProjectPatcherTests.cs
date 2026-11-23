@@ -1,3 +1,4 @@
+using System.Text;
 using Xunit;
 
 namespace NuGetVulnFixer.Tests;
@@ -131,6 +132,56 @@ public class XmlProjectPatcherTests
             manager.Rollback(new[] { tempFile });
             Assert.Equal("OriginalContent", File.ReadAllText(tempFile));
             Assert.Empty(manager.GetModifiedFiles(new[] { tempFile }));
+        }
+        finally
+        {
+            if (File.Exists(tempFile)) File.Delete(tempFile);
+        }
+    }
+
+    [Fact]
+    public void FileSnapshotManager_PreservesBomOnRollback()
+    {
+        var tempFile = Path.GetTempFileName();
+        try
+        {
+            var utf8Bom = new UTF8Encoding(true);
+            File.WriteAllText(tempFile, "ContentWithBom", utf8Bom);
+            var initialBytes = File.ReadAllBytes(tempFile);
+            Assert.Equal(0xEF, initialBytes[0]);
+            Assert.Equal(0xBB, initialBytes[1]);
+            Assert.Equal(0xBF, initialBytes[2]);
+
+            var manager = new FileSnapshotManager();
+            manager.Capture(new[] { tempFile });
+
+            File.WriteAllText(tempFile, "ModifiedText", new UTF8Encoding(false));
+            manager.Rollback(new[] { tempFile });
+
+            var rolledBackBytes = File.ReadAllBytes(tempFile);
+            Assert.Equal(initialBytes, rolledBackBytes);
+        }
+        finally
+        {
+            if (File.Exists(tempFile)) File.Delete(tempFile);
+        }
+    }
+
+    [Fact]
+    public void UpdateOrAddPackageReference_WithLowercaseAttributes_UpdatesCorrectly()
+    {
+        var tempFile = Path.GetTempFileName();
+        try
+        {
+            var initialXml = "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference include=\"MyPackage\" version=\"1.0.0\" /></ItemGroup></Project>";
+            File.WriteAllText(tempFile, initialXml);
+
+            var patcher = new XmlProjectPatcher();
+            patcher.UpdateOrAddPackageReference(tempFile, "MyPackage", "2.0.0");
+
+            var updatedXml = File.ReadAllText(tempFile);
+            Assert.Contains("version=\"2.0.0\"", updatedXml);
+            Assert.DoesNotContain("Version=", updatedXml); // didn't add duplicate attribute
         }
         finally
         {

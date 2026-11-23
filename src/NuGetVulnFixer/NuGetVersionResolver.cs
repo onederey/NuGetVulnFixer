@@ -147,8 +147,7 @@ public sealed class NuGetVersionResolver(INuGetPackageClient packageClient)
         }
 
         int? minTfmMajor = GetMinTfmMajor(packageGroup.Occurrences);
-        bool isFrameworkPackage = packageId.StartsWith("Microsoft.", StringComparison.OrdinalIgnoreCase) ||
-                                  packageId.StartsWith("System.", StringComparison.OrdinalIgnoreCase);
+        bool isFrameworkPackage = IsFrameworkAlignedPackage(packageId);
 
         var stableVersionsAboveCurrent = allVersions
             .Where(v => !v.IsPrerelease && v > maxCurrentVersion)
@@ -194,7 +193,7 @@ public sealed class NuGetVersionResolver(INuGetPackageClient packageClient)
             filteredCandidates = sameMajorCandidates;
         }
 
-        if (isFrameworkPackage && minTfmMajor.HasValue)
+        if (isFrameworkPackage && minTfmMajor.HasValue && maxCurrentVersion.Major <= minTfmMajor.Value)
         {
             var tfmCompatibleCandidates = filteredCandidates
                 .Where(v => v.Major <= minTfmMajor.Value)
@@ -214,6 +213,18 @@ public sealed class NuGetVersionResolver(INuGetPackageClient packageClient)
 
         var chosenSafeVersion = filteredCandidates.First();
         return new VersionResolutionResult(true, chosenSafeVersion, null);
+    }
+
+    public static bool IsFrameworkAlignedPackage(string packageId)
+    {
+        return packageId.StartsWith("Microsoft.AspNetCore.", StringComparison.OrdinalIgnoreCase) ||
+               packageId.StartsWith("Microsoft.Extensions.", StringComparison.OrdinalIgnoreCase) ||
+               packageId.StartsWith("Microsoft.EntityFrameworkCore.", StringComparison.OrdinalIgnoreCase) ||
+               packageId.StartsWith("Microsoft.NETCore.App.", StringComparison.OrdinalIgnoreCase) ||
+               packageId.StartsWith("System.Security.Cryptography.", StringComparison.OrdinalIgnoreCase) ||
+               packageId.Equals("System.Text.Json", StringComparison.OrdinalIgnoreCase) ||
+               packageId.Equals("System.Text.Encodings.Web", StringComparison.OrdinalIgnoreCase) ||
+               packageId.Equals("System.IO.Pipelines", StringComparison.OrdinalIgnoreCase);
     }
 
     public static int? GetMinTfmMajor(IEnumerable<VulnerablePackageOccurrence> occurrences)

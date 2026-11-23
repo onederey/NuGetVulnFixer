@@ -241,4 +241,35 @@ public class NuGetVersionResolverTests
         Assert.Contains("target framework version limit", result.SkipReason, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("net8.0", result.SkipReason, StringComparison.OrdinalIgnoreCase);
     }
+
+    [Fact]
+    public async Task IndependentMicrosoftPackages_LikeTestSdk_AreNotBlockedByTfm()
+    {
+        var client = new TestNuGetPackageClient();
+        client.VulnerabilityRanges["Microsoft.NET.Test.Sdk"] = new List<VersionRange>
+        {
+            VersionRange.Parse("[17.0.0, 17.5.0]")
+        };
+        client.PackageVersions["Microsoft.NET.Test.Sdk"] = new List<NuGetVersion>
+        {
+            NuGetVersion.Parse("17.5.0"),
+            NuGetVersion.Parse("17.6.0")
+        };
+
+        var group = new VulnerablePackageGroup(
+            "Microsoft.NET.Test.Sdk",
+            NuGetVersion.Parse("17.5.0"),
+            HasDirect: true,
+            Occurrences: new[]
+            {
+                new VulnerablePackageOccurrence("App.csproj", "net8.0", "17.5.0", true, Array.Empty<VulnerabilityAdvisory>())
+            },
+            AllAdvisories: Array.Empty<VulnerabilityAdvisory>());
+
+        var resolver = new NuGetVersionResolver(client);
+        var result = await resolver.ResolveSafeVersionAsync(group, allowMajor: false);
+
+        Assert.True(result.IsSafeFound);
+        Assert.Equal(NuGetVersion.Parse("17.6.0"), result.SafeVersion);
+    }
 }

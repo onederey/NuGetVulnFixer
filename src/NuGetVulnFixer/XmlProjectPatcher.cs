@@ -6,7 +6,7 @@ namespace NuGetVulnFixer;
 
 public sealed class FileSnapshotManager
 {
-    private readonly Dictionary<string, string> _originalContents = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, byte[]> _originalContents = new(StringComparer.OrdinalIgnoreCase);
 
     public void Capture(IEnumerable<string> filePaths)
     {
@@ -14,7 +14,7 @@ public sealed class FileSnapshotManager
         {
             if (File.Exists(path) && !_originalContents.ContainsKey(path))
             {
-                _originalContents[path] = File.ReadAllText(path);
+                _originalContents[path] = File.ReadAllBytes(path);
             }
         }
     }
@@ -23,9 +23,9 @@ public sealed class FileSnapshotManager
     {
         foreach (var path in filePaths)
         {
-            if (_originalContents.TryGetValue(path, out var originalText))
+            if (_originalContents.TryGetValue(path, out var originalBytes))
             {
-                File.WriteAllText(path, originalText);
+                File.WriteAllBytes(path, originalBytes);
             }
         }
     }
@@ -35,10 +35,10 @@ public sealed class FileSnapshotManager
         var modified = new List<string>();
         foreach (var path in filePaths)
         {
-            if (File.Exists(path) && _originalContents.TryGetValue(path, out var originalText))
+            if (File.Exists(path) && _originalContents.TryGetValue(path, out var originalBytes))
             {
-                var currentText = File.ReadAllText(path);
-                if (!string.Equals(originalText, currentText, StringComparison.Ordinal))
+                var currentBytes = File.ReadAllBytes(path);
+                if (!originalBytes.AsSpan().SequenceEqual(currentBytes))
                 {
                     modified.Add(path);
                 }
@@ -52,15 +52,15 @@ public sealed class XmlProjectPatcher
 {
     public bool UpdateOrAddPackageVersion(string propsPath, string packageId, string newVersion)
     {
-        var (doc, eol) = LoadPreservingWhitespace(propsPath);
+        var (doc, eol, hasBom) = LoadPreservingWhitespace(propsPath);
         var existing = doc.Descendants()
             .FirstOrDefault(e => e.Name.LocalName.Equals("PackageVersion", StringComparison.OrdinalIgnoreCase) &&
-                                 (string.Equals(e.Attribute("Include")?.Value, packageId, StringComparison.OrdinalIgnoreCase) ||
-                                  string.Equals(e.Attribute("Update")?.Value, packageId, StringComparison.OrdinalIgnoreCase)));
+                                 (string.Equals(GetAttribute(e, "Include")?.Value, packageId, StringComparison.OrdinalIgnoreCase) ||
+                                  string.Equals(GetAttribute(e, "Update")?.Value, packageId, StringComparison.OrdinalIgnoreCase)));
 
         if (existing != null)
         {
-            var versionAttr = existing.Attribute("Version");
+            var versionAttr = GetAttribute(existing, "Version");
             if (versionAttr != null)
             {
                 versionAttr.Value = newVersion;
@@ -81,8 +81,12 @@ public sealed class XmlProjectPatcher
         else
         {
             var targetItemGroup = doc.Descendants()
-                .FirstOrDefault(e => e.Name.LocalName.Equals("ItemGroup", StringComparison.OrdinalIgnoreCase) &&
-                                     e.Elements().Any(c => c.Name.LocalName.Equals("PackageVersion", StringComparison.OrdinalIgnoreCase)))
+                .Where(e => e.Name.LocalName.Equals("ItemGroup", StringComparison.OrdinalIgnoreCase) &&
+                            GetAttribute(e, "Condition") == null)
+                .FirstOrDefault(e => e.Elements().Any(c => c.Name.LocalName.Equals("PackageVersion", StringComparison.OrdinalIgnoreCase)))
+                ?? doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName.Equals("ItemGroup", StringComparison.OrdinalIgnoreCase) &&
+                                         GetAttribute(e, "Condition") == null)
                 ?? doc.Descendants().FirstOrDefault(e => e.Name.LocalName.Equals("ItemGroup", StringComparison.OrdinalIgnoreCase));
 
             if (targetItemGroup == null)
@@ -100,13 +104,13 @@ public sealed class XmlProjectPatcher
             InsertIntoItemGroup(targetItemGroup, newElement, eol);
         }
 
-        SavePreservingFormatting(doc, propsPath, eol);
+        SavePreservingFormatting(doc, propsPath, eol, hasBom);
         return true;
     }
 
     public bool EnsureCentralTransitivePinning(string propsPath)
     {
-        var (doc, eol) = LoadPreservingWhitespace(propsPath);
+        var (doc, eol, hasBom) = LoadPreservingWhitespace(propsPath);
         var existingPinning = doc.Descendants()
             .FirstOrDefault(e => e.Name.LocalName.Equals("CentralPackageTransitivePinningEnabled", StringComparison.OrdinalIgnoreCase));
 
@@ -137,21 +141,21 @@ public sealed class XmlProjectPatcher
             InsertIntoPropertyGroup(propertyGroup, newElement, eol);
         }
 
-        SavePreservingFormatting(doc, propsPath, eol);
+        SavePreservingFormatting(doc, propsPath, eol, hasBom);
         return true;
     }
 
     public bool UpdateOrAddPackageReference(string csprojPath, string packageId, string newVersion)
     {
-        var (doc, eol) = LoadPreservingWhitespace(csprojPath);
+        var (doc, eol, hasBom) = LoadPreservingWhitespace(csprojPath);
         var existing = doc.Descendants()
             .FirstOrDefault(e => e.Name.LocalName.Equals("PackageReference", StringComparison.OrdinalIgnoreCase) &&
-                                 (string.Equals(e.Attribute("Include")?.Value, packageId, StringComparison.OrdinalIgnoreCase) ||
-                                  string.Equals(e.Attribute("Update")?.Value, packageId, StringComparison.OrdinalIgnoreCase)));
+                                 (string.Equals(GetAttribute(e, "Include")?.Value, packageId, StringComparison.OrdinalIgnoreCase) ||
+                                  string.Equals(GetAttribute(e, "Update")?.Value, packageId, StringComparison.OrdinalIgnoreCase)));
 
         if (existing != null)
         {
-            var versionAttr = existing.Attribute("Version");
+            var versionAttr = GetAttribute(existing, "Version");
             if (versionAttr != null)
             {
                 versionAttr.Value = newVersion;
@@ -172,8 +176,12 @@ public sealed class XmlProjectPatcher
         else
         {
             var targetItemGroup = doc.Descendants()
-                .FirstOrDefault(e => e.Name.LocalName.Equals("ItemGroup", StringComparison.OrdinalIgnoreCase) &&
-                                     e.Elements().Any(c => c.Name.LocalName.Equals("PackageReference", StringComparison.OrdinalIgnoreCase)))
+                .Where(e => e.Name.LocalName.Equals("ItemGroup", StringComparison.OrdinalIgnoreCase) &&
+                            GetAttribute(e, "Condition") == null)
+                .FirstOrDefault(e => e.Elements().Any(c => c.Name.LocalName.Equals("PackageReference", StringComparison.OrdinalIgnoreCase)))
+                ?? doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName.Equals("ItemGroup", StringComparison.OrdinalIgnoreCase) &&
+                                         GetAttribute(e, "Condition") == null)
                 ?? doc.Descendants().FirstOrDefault(e => e.Name.LocalName.Equals("ItemGroup", StringComparison.OrdinalIgnoreCase));
 
             if (targetItemGroup == null)
@@ -191,30 +199,37 @@ public sealed class XmlProjectPatcher
             InsertIntoItemGroup(targetItemGroup, newElement, eol);
         }
 
-        SavePreservingFormatting(doc, csprojPath, eol);
+        SavePreservingFormatting(doc, csprojPath, eol, hasBom);
         return true;
     }
 
-    public static (XDocument Document, string Eol) LoadPreservingWhitespace(string path)
+    public static (XDocument Document, string Eol, bool HasBom) LoadPreservingWhitespace(string path)
     {
-        var text = File.ReadAllText(path);
+        var bytes = File.ReadAllBytes(path);
+        bool hasBom = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF;
+        var text = Encoding.UTF8.GetString(hasBom ? bytes[3..] : bytes);
         var eol = text.Contains("\r\n") ? "\r\n" : "\n";
         using var reader = new StringReader(text);
         var doc = XDocument.Load(reader, LoadOptions.PreserveWhitespace);
-        return (doc, eol);
+        return (doc, eol, hasBom);
     }
 
-    public static void SavePreservingFormatting(XDocument doc, string path, string eol)
+    public static void SavePreservingFormatting(XDocument doc, string path, string eol, bool hasBom = false)
     {
         var settings = new XmlWriterSettings
         {
             OmitXmlDeclaration = doc.Declaration == null,
             NewLineChars = eol,
             Indent = false,
-            Encoding = new UTF8Encoding(false)
+            Encoding = new UTF8Encoding(hasBom)
         };
         using var writer = XmlWriter.Create(path, settings);
         doc.Save(writer);
+    }
+
+    public static XAttribute? GetAttribute(XElement elem, string attributeName)
+    {
+        return elem.Attributes().FirstOrDefault(a => a.Name.LocalName.Equals(attributeName, StringComparison.OrdinalIgnoreCase));
     }
 
     private static void InsertIntoItemGroup(XElement itemGroup, XElement newElement, string eol)
