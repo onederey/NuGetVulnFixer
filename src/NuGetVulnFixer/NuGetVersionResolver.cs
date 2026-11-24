@@ -24,10 +24,12 @@ public sealed class NuGetFeedClient : INuGetPackageClient
 {
     private readonly IReadOnlyList<SourceRepository> _repositories;
     private readonly bool _verbose;
+    private readonly IAppLogger _logger;
 
-    public NuGetFeedClient(string slnDir, string configFile = "", bool verbose = false)
+    public NuGetFeedClient(string slnDir, string configFile = "", bool verbose = false, IAppLogger? logger = null)
     {
         _verbose = verbose;
+        _logger = logger ?? new ConsoleAppLogger(verbose);
 
         ISettings settings;
         if (!string.IsNullOrWhiteSpace(configFile) && File.Exists(configFile))
@@ -43,13 +45,10 @@ public sealed class NuGetFeedClient : INuGetPackageClient
         var sourceProvider = new PackageSourceProvider(settings);
         var sources = sourceProvider.LoadPackageSources().Where(s => s.IsEnabled).ToList();
 
-        if (verbose)
+        _logger.Debug("NuGet", $"Loaded {sources.Count} package source(s):");
+        foreach (var s in sources)
         {
-            Console.WriteLine($"[NuGet] Loaded {sources.Count} package source(s):");
-            foreach (var s in sources)
-            {
-                Console.WriteLine($"  - {s.Name}: {s.Source}");
-            }
+            _logger.Debug("NuGet", $"  - {s.Name}: {s.Source}");
         }
 
         var repos = new List<SourceRepository>();
@@ -87,13 +86,11 @@ public sealed class NuGetFeedClient : INuGetPackageClient
             }
             catch (Exception ex)
             {
-                if (_verbose)
-                {
-                    Console.WriteLine($"[NuGet Warning] Failed to get vulnerability ranges for '{packageId}' from source '{repo.PackageSource.Name}': {ex.Message}");
-                }
+                _logger.Debug("NuGet", $"Failed to get vulnerability ranges for '{packageId}' from source '{repo.PackageSource.Name}': {ex.Message}");
             }
         }
 
+        _logger.Debug("NuGet", $"Package '{packageId}': retrieved {ranges.Count} vulnerability range(s).");
         return ranges;
     }
 
@@ -118,13 +115,11 @@ public sealed class NuGetFeedClient : INuGetPackageClient
             }
             catch (Exception ex)
             {
-                if (_verbose)
-                {
-                    Console.WriteLine($"[NuGet Warning] Failed to get package versions for '{packageId}' from source '{repo.PackageSource.Name}': {ex.Message}");
-                }
+                _logger.Debug("NuGet", $"Failed to get package versions for '{packageId}' from source '{repo.PackageSource.Name}': {ex.Message}");
             }
         }
 
+        _logger.Debug("NuGet", $"Package '{packageId}': retrieved {allVersions.Count} total version(s) from feed(s).");
         return allVersions.OrderBy(v => v).ToList();
     }
 
@@ -151,10 +146,7 @@ public sealed class NuGetFeedClient : INuGetPackageClient
             }
             catch (Exception ex)
             {
-                if (_verbose)
-                {
-                    Console.WriteLine($"[NuGet Warning] Failed to get dependency groups for '{packageId} {version}' from source '{repo.PackageSource.Name}': {ex.Message}");
-                }
+                _logger.Debug("NuGet", $"Failed to get dependency groups for '{packageId} {version}' from source '{repo.PackageSource.Name}': {ex.Message}");
             }
         }
 
@@ -166,8 +158,10 @@ public sealed class NuGetVersionResolver(
     INuGetPackageClient packageClient,
     IPackageSearchResolver? packageSearchResolver = null,
     string? workingDir = null,
-    string? configFile = null)
+    string? configFile = null,
+    IAppLogger? logger = null)
 {
+    private readonly IAppLogger _logger = logger ?? NullAppLogger.Instance;
     public INuGetPackageClient PackageClient => packageClient;
 
     public async Task<VersionResolutionResult> ResolveSafeVersionAsync(
@@ -178,27 +172,33 @@ public sealed class NuGetVersionResolver(
         var packageId = packageGroup.PackageId;
         var maxCurrentVersion = packageGroup.MaxCurrentVersion;
 
+        _logger.Debug("Resolve", $"Resolving safe version for '{packageId}' (max current: {maxCurrentVersion}, allowMajor: {allowMajor})...");
+
         var vulnRanges = await packageClient.GetVulnerabilityRangesAsync(packageId, cancellationToken);
         var allVersions = (await packageClient.GetPackageVersionsAsync(packageId, cancellationToken)).ToList();
 
         if (allVersions.Count == 0 && packageSearchResolver != null && !string.IsNullOrEmpty(workingDir))
         {
+            _logger.Debug("Resolve", $"No versions in feed client for '{packageId}', attempting dotnet package search fallback...");
             try
             {
                 var searched = await packageSearchResolver.SearchPackageVersionsAsync(packageId, workingDir, configFile ?? "", cancellationToken);
                 allVersions.AddRange(searched);
+                _logger.Debug("Resolve", $"Package search fallback found {searched.Count} version(s) for '{packageId}'.");
             }
             catch (OperationCanceledException)
             {
                 throw;
             }
-            catch
+            catch (Exception ex)
             {
+                _logger.Debug("Resolve", $"Package search fallback failed for '{packageId}': {ex.Message}");
             }
         }
 
         if (allVersions.Count == 0)
         {
+            _logger.Debug("Resolve", $"No versions found for package '{packageId}' in configured feeds.");
             return new VersionResolutionResult(false, null, $"No versions found for package '{packageId}' in configured feeds.");
         }
 
@@ -214,6 +214,8 @@ public sealed class NuGetVersionResolver(
             .Where(v => !vulnRanges.Any(r => r.Satisfies(v)))
             .ToList();
 
+        _logger.Debug("Resolve", $"Package '{packageId}': {allVersions.Count} total versions, {stableVersionsAboveCurrent.Count} stable versions above {maxCurrentVersion}, {safeCandidates.Count} safe candidate(s).");
+
         if (safeCandidates.Count == 0)
         {
             var prereleaseSafe = allVersions
@@ -222,9 +224,11 @@ public sealed class NuGetVersionResolver(
 
             if (prereleaseSafe.Count > 0)
             {
+                _logger.Debug("Resolve", $"Package '{packageId}': safe versions exist only as prerelease.");
                 return new VersionResolutionResult(false, null, "Safe versions exist only as prerelease.");
             }
 
+            _logger.Debug("Resolve", $"Package '{packageId}': no safe version found in configured feeds.");
             return new VersionResolutionResult(false, null, "No safe version found in configured feeds.");
         }
 
@@ -240,6 +244,7 @@ public sealed class NuGetVersionResolver(
             {
                 var nextMajorSafe = filteredCandidates.FirstOrDefault(v => v.Major > maxCurrentVersion.Major);
                 var majorInfo = nextMajorSafe != null ? $" (found in {nextMajorSafe.Major}.x)" : "";
+                _logger.Debug("Resolve", $"Package '{packageId}': fix exists in next major version{majorInfo}, but --allow-major was not specified.");
                 return new VersionResolutionResult(
                     false,
                     null,
@@ -258,6 +263,7 @@ public sealed class NuGetVersionResolver(
             if (tfmCompatibleCandidates.Count == 0)
             {
                 var higherTfmVer = filteredCandidates.FirstOrDefault();
+                _logger.Debug("Resolve", $"Package '{packageId}': fix ({higherTfmVer}) exceeds target framework version limit (net{minTfmMajor.Value}.0).");
                 return new VersionResolutionResult(
                     false,
                     null,
@@ -268,6 +274,7 @@ public sealed class NuGetVersionResolver(
         }
 
         var chosenSafeVersion = filteredCandidates.First();
+        _logger.Debug("Resolve", $"Package '{packageId}': selected safe version '{chosenSafeVersion}'.");
         return new VersionResolutionResult(true, chosenSafeVersion, null);
     }
 

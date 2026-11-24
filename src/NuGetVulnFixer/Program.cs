@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace NuGetVulnFixer;
 
 public static class Program
@@ -31,19 +33,29 @@ public static class Program
 
         try
         {
+            var totalSw = Stopwatch.StartNew();
+            var logger = new ConsoleAppLogger(options.Verbose);
+            logger.Debug("Init", "NuGetVulnFixer starting...");
+            logger.Debug("Init", $"Target solution: '{options.SlnPath}'");
+            logger.Debug("Init", $"Options: DryRun={options.DryRun}, SkipTests={options.SkipTests}, SkipTestProjects={options.SkipTestProjects}, SkipTestSolutions={options.SkipTestSolutions}, AllowMajor={options.AllowMajor}");
+            logger.Debug("Init", $"FixLevels: {(options.FixLevels != null && options.FixLevels.Count > 0 ? string.Join(", ", options.FixLevels.Select(l => l.ToCanonicalName())) : "All")}");
+            logger.Debug("Init", $"ConfigFile: {(string.IsNullOrEmpty(options.ConfigFile) ? "(default)" : options.ConfigFile)}");
+            logger.Debug("Init", $"ReportPath: '{options.ReportPath}'");
+
             var slnDir = Path.GetDirectoryName(options.SlnPath)!;
-            var runner = new DotnetRunner(options.Verbose);
-            var scanner = new VulnerabilityScanner(runner);
-            var feedClient = new NuGetFeedClient(slnDir, options.ConfigFile, options.Verbose);
-            var packageSearchResolver = new DotnetPackageSearchResolver(runner);
-            var resolver = new NuGetVersionResolver(feedClient, packageSearchResolver, slnDir, options.ConfigFile);
+            var runner = new DotnetRunner(options.Verbose, logger: logger);
+            var scanner = new VulnerabilityScanner(runner, logger: logger);
+            var feedClient = new NuGetFeedClient(slnDir, options.ConfigFile, options.Verbose, logger: logger);
+            var packageSearchResolver = new DotnetPackageSearchResolver(runner, logger: logger);
+            var resolver = new NuGetVersionResolver(feedClient, packageSearchResolver, slnDir, options.ConfigFile, logger: logger);
             var dependencyGraph = new DependencyGraph(feedClient);
             var xmlPatcher = new XmlProjectPatcher();
-            var outdatedResolver = new DotnetOutdatedPackageResolver(runner);
+            var outdatedResolver = new DotnetOutdatedPackageResolver(runner, logger: logger);
 
-            var orchestrator = new FixOrchestrator(runner, scanner, resolver, dependencyGraph, xmlPatcher, outdatedResolver, packageSearchResolver);
+            var orchestrator = new FixOrchestrator(runner, scanner, resolver, dependencyGraph, xmlPatcher, outdatedResolver, packageSearchResolver, logger: logger);
             var summary = await orchestrator.RunAsync(options, cts.Token);
 
+            logger.Debug("Report", "Fix orchestration completed. Generating summary and report...");
             PrintSummaryTable(summary);
 
             var reportWriter = new MarkdownReportWriter();
@@ -54,9 +66,17 @@ public static class Program
             {
                 Directory.CreateDirectory(reportDir);
             }
+            logger.Debug("Report", $"Writing markdown report to '{options.ReportPath}'...");
             await File.WriteAllTextAsync(options.ReportPath, markdown, cts.Token);
             Console.WriteLine();
             Console.WriteLine($"Markdown report saved to: {options.ReportPath}");
+
+            totalSw.Stop();
+            var fixedCount = summary.Results.Count(r => r.Status == FixStatus.Fixed);
+            var dryRunCount = summary.Results.Count(r => r.Status == FixStatus.DryRunPlanned);
+            var failedCount = summary.Results.Count(r => r.Status is FixStatus.Failed or FixStatus.NoCompatibleFix);
+            var skippedCount = summary.Results.Count(r => r.Status == FixStatus.Skipped);
+            logger.Debug("Done", $"Finished in {totalSw.Elapsed.TotalSeconds:F2}s. Results: {fixedCount} fixed, {dryRunCount} planned, {failedCount} failed, {skippedCount} skipped.");
 
             bool hasFailures = summary.Results.Any(r => r.Status is FixStatus.Failed or FixStatus.NoCompatibleFix);
             return hasFailures ? 2 : 0;

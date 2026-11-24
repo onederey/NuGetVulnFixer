@@ -12,8 +12,10 @@ public interface IOutdatedPackageResolver
         CancellationToken cancellationToken = default);
 }
 
-public sealed class DotnetOutdatedPackageResolver(IDotnetRunner runner) : IOutdatedPackageResolver
+public sealed class DotnetOutdatedPackageResolver(IDotnetRunner runner, IAppLogger? logger = null) : IOutdatedPackageResolver
 {
+    private readonly IAppLogger _logger = logger ?? NullAppLogger.Instance;
+
     public async Task<IReadOnlyDictionary<string, NuGetVersion>> GetOutdatedPackagesAsync(
         string slnPath,
         bool allowMajor,
@@ -24,14 +26,18 @@ public sealed class DotnetOutdatedPackageResolver(IDotnetRunner runner) : IOutda
         var minorFlag = allowMajor ? "" : " --highest-minor";
         var configArg = !string.IsNullOrWhiteSpace(configFile) ? $" --configfile \"{configFile}\"" : "";
         var args = $"list \"{slnPath}\" package --outdated{minorFlag} --include-transitive --format json{configArg}";
+        _logger.Debug("Outdated", $"Checking outdated packages across solution (allowMajor: {allowMajor})...");
 
         var result = await runner.RunAsync(workingDir, args, cancellationToken);
         if (!result.Success && string.IsNullOrWhiteSpace(result.StandardOutput))
         {
+            _logger.Debug("Outdated", "No output from 'dotnet list package --outdated'.");
             return new Dictionary<string, NuGetVersion>(StringComparer.OrdinalIgnoreCase);
         }
 
-        return ParseOutdatedJson(result.StandardOutput);
+        var dict = ParseOutdatedJson(result.StandardOutput);
+        _logger.Debug("Outdated", $"Parsed {dict.Count} outdated package(s).");
+        return dict;
     }
 
     public static IReadOnlyDictionary<string, NuGetVersion> ParseOutdatedJson(string jsonText)

@@ -12,8 +12,10 @@ public interface IPackageSearchResolver
         CancellationToken cancellationToken = default);
 }
 
-public sealed class DotnetPackageSearchResolver(IDotnetRunner runner) : IPackageSearchResolver
+public sealed class DotnetPackageSearchResolver(IDotnetRunner runner, IAppLogger? logger = null) : IPackageSearchResolver
 {
+    private readonly IAppLogger _logger = logger ?? NullAppLogger.Instance;
+
     public async Task<IReadOnlyList<NuGetVersion>> SearchPackageVersionsAsync(
         string packageId,
         string workingDirectory,
@@ -22,23 +24,28 @@ public sealed class DotnetPackageSearchResolver(IDotnetRunner runner) : IPackage
     {
         var configArg = !string.IsNullOrWhiteSpace(configFile) ? $" --configfile \"{configFile}\"" : "";
         var args = $"package search \"{packageId}\" --exact-match --format json{configArg}";
+        _logger.Debug("Search", $"Searching versions via dotnet package search for '{packageId}'...");
 
         try
         {
             var result = await runner.RunAsync(workingDirectory, args, cancellationToken);
             if (!result.Success && string.IsNullOrWhiteSpace(result.StandardOutput))
             {
+                _logger.Debug("Search", $"dotnet package search for '{packageId}' returned no output.");
                 return Array.Empty<NuGetVersion>();
             }
 
-            return ParsePackageSearchJson(result.StandardOutput, packageId);
+            var versions = ParsePackageSearchJson(result.StandardOutput, packageId);
+            _logger.Debug("Search", $"dotnet package search found {versions.Count} version(s) for '{packageId}'.");
+            return versions;
         }
         catch (OperationCanceledException)
         {
             throw;
         }
-        catch
+        catch (Exception ex)
         {
+            _logger.Debug("Search", $"dotnet package search failed for '{packageId}': {ex.Message}");
             return Array.Empty<NuGetVersion>();
         }
     }

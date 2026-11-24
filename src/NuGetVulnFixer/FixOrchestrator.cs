@@ -48,64 +48,95 @@ public sealed class FixOrchestrator(
     DependencyGraph dependencyGraph,
     XmlProjectPatcher xmlPatcher,
     IOutdatedPackageResolver? outdatedResolver = null,
-    IPackageSearchResolver? packageSearchResolver = null)
+    IPackageSearchResolver? packageSearchResolver = null,
+    IAppLogger? logger = null)
 {
     private readonly IOutdatedPackageResolver _outdatedResolver = outdatedResolver ?? new DotnetOutdatedPackageResolver(runner);
     private readonly IPackageSearchResolver _packageSearchResolver = packageSearchResolver ?? new DotnetPackageSearchResolver(runner);
+    private readonly IAppLogger? _logger = logger;
 
     public async Task<OrchestrationSummary> RunAsync(CliOptions options, CancellationToken cancellationToken = default)
     {
+        var logger = _logger ?? new ConsoleAppLogger(options.Verbose);
         var originalSlnPath = options.SlnPath;
         var workingDir = Path.GetDirectoryName(originalSlnPath)!;
+
+        logger.Debug("Init", $"Starting orchestration for '{originalSlnPath}' (dryRun: {options.DryRun}, skipTests: {options.SkipTests}, allowMajor: {options.AllowMajor})...");
 
         // Automatically sanitize .shproj from .sln in-memory/temp to prevent MSBuild CodeSharing errors
         using var sanitizer = SolutionSanitizer.Create(originalSlnPath);
         var effectiveSlnPath = sanitizer.EffectiveSlnPath;
+        if (!string.Equals(effectiveSlnPath, originalSlnPath, StringComparison.OrdinalIgnoreCase))
+        {
+            logger.Debug("Preflight", $"Sanitized solution created to bypass incompatible project types: '{effectiveSlnPath}'.");
+        }
 
         // Skip entire solution if --skip-test-solutions is set and solution has test projects
         if (options.SkipTestSolutions && File.Exists(effectiveSlnPath))
         {
+            logger.Debug("Preflight", "Checking if solution contains test projects (--skip-test-solutions)...");
             var slnText = await File.ReadAllTextAsync(effectiveSlnPath, cancellationToken);
             var projPaths = SolutionProjectExtractor.GetProjectPaths(slnText, workingDir);
             if (projPaths.Any(p => TestProjectDetector.IsTestProject(p, workingDir)))
             {
-                if (options.Verbose)
-                {
-                    Console.WriteLine("Solution contains test projects and --skip-test-solutions was specified. Skipping solution.");
-                }
+                logger.Debug("Preflight", "Solution contains test projects and --skip-test-solutions was specified. Skipping solution.");
                 return new OrchestrationSummary(originalSlnPath, DateTimeOffset.Now, options.DryRun, Array.Empty<PackageFixResult>());
             }
         }
 
         // Preflight Check: restore
+        logger.Debug("Preflight", "Starting baseline preflight checks (restore, build, test)...");
         var configArg = !string.IsNullOrWhiteSpace(options.ConfigFile) ? $" --configfile \"{options.ConfigFile}\"" : "";
+        logger.Debug("Preflight", $"Running baseline 'dotnet restore' on '{effectiveSlnPath}'...");
         var restorePreflight = await runner.RunAsync(workingDir, $"restore \"{effectiveSlnPath}\"{configArg}", cancellationToken);
         if (!restorePreflight.Success)
         {
+            logger.Debug("Preflight", "Baseline 'dotnet restore' failed.");
             throw new InvalidOperationException($"Initial 'dotnet restore' failed before any changes:{Environment.NewLine}{FormatError(restorePreflight)}");
         }
+        logger.Debug("Preflight", "Baseline 'dotnet restore' succeeded.");
 
         // Preflight Check: build
+        logger.Debug("Preflight", $"Running baseline 'dotnet build --no-restore' on '{effectiveSlnPath}'...");
         var buildPreflight = await runner.RunAsync(workingDir, $"build --no-restore \"{effectiveSlnPath}\"", cancellationToken);
         if (!buildPreflight.Success)
         {
+            logger.Debug("Preflight", "Baseline 'dotnet build' failed.");
             throw new InvalidOperationException($"Initial 'dotnet build --no-restore' failed before any changes:{Environment.NewLine}{FormatError(buildPreflight)}");
         }
+        logger.Debug("Preflight", "Baseline 'dotnet build' succeeded.");
 
         // Preflight Check: tests (ensure baseline is green before modifying dependencies)
         if (!options.SkipTests && !options.DryRun)
         {
+            logger.Debug("Preflight", $"Running baseline 'dotnet test --no-build' on '{effectiveSlnPath}'...");
             var testPreflight = await runner.RunAsync(workingDir, $"test --no-build \"{effectiveSlnPath}\"", cancellationToken);
             if (!testPreflight.Success)
             {
+                logger.Debug("Preflight", "Baseline 'dotnet test' failed.");
                 throw new InvalidOperationException($"Initial 'dotnet test' failed before any changes. Please fix existing test failures first or run with --skip-tests:{Environment.NewLine}{FormatError(testPreflight)}");
             }
+            logger.Debug("Preflight", "Baseline 'dotnet test' succeeded.");
         }
+        else
+        {
+            logger.Debug("Preflight", "Skipping baseline 'dotnet test' (--skip-tests or --dry-run is set).");
+        }
+        logger.Debug("Preflight", "All baseline preflight checks passed successfully.");
 
+        logger.Debug("Scan", $"Scanning solution for vulnerable packages...");
         var vulnerableGroups = await scanner.ScanAsync(effectiveSlnPath, options.ConfigFile, cancellationToken);
         if (vulnerableGroups.Count == 0)
         {
+            logger.Debug("Scan", "No vulnerable packages found in solution.");
             return new OrchestrationSummary(originalSlnPath, DateTimeOffset.Now, options.DryRun, Array.Empty<PackageFixResult>());
+        }
+
+        logger.Debug("Scan", $"Scan identified {vulnerableGroups.Count} vulnerable package group(s):");
+        foreach (var g in vulnerableGroups)
+        {
+            var severities = string.Join(", ", g.AllAdvisories.Select(a => a.Severity).Distinct());
+            logger.Debug("Scan", $"  - {g.PackageId} (Current: {g.MaxCurrentVersion}, Direct: {g.HasDirect}, Occurrences: {g.Occurrences.Count}, Severities: [{severities}])");
         }
 
         // Process Direct dependencies first so upgrading them can automatically resolve transitives
@@ -119,22 +150,30 @@ public sealed class FixOrchestrator(
         IReadOnlyDictionary<string, NuGetVersion> outdatedMap = new Dictionary<string, NuGetVersion>(StringComparer.OrdinalIgnoreCase);
         try
         {
+            logger.Debug("Outdated", "Checking for outdated package versions across solution for potential parent updates...");
             outdatedMap = await _outdatedResolver.GetOutdatedPackagesAsync(
                 effectiveSlnPath,
                 options.AllowMajor,
                 options.ConfigFile,
                 cancellationToken);
+            logger.Debug("Outdated", $"Found {outdatedMap.Count} outdated package(s).");
         }
         catch (OperationCanceledException)
         {
             throw;
         }
-        catch
+        catch (Exception ex)
         {
+            logger.Debug("Outdated", $"Failed to resolve outdated packages: {ex.Message}");
         }
 
-        foreach (var group in orderedGroups)
+        logger.Debug("Fix", $"Beginning processing of {orderedGroups.Count} vulnerable package(s)...");
+
+        for (int groupIdx = 0; groupIdx < orderedGroups.Count; groupIdx++)
         {
+            var group = orderedGroups[groupIdx];
+            logger.Debug("Fix", $"[{groupIdx + 1}/{orderedGroups.Count}] Processing package '{group.PackageId}' (Current: {group.MaxCurrentVersion}, Direct: {group.HasDirect})...");
+
             // If skip-test-projects is active, filter out test projects
             var targetOccurrences = group.Occurrences;
             if (options.SkipTestProjects)
@@ -145,6 +184,7 @@ public sealed class FixOrchestrator(
 
                 if (nonTestOccurrences.Count == 0)
                 {
+                    logger.Debug("Fix", $"Skipping package '{group.PackageId}': only referenced in test projects (--skip-test-projects).");
                     results.Add(new PackageFixResult(
                         group.PackageId,
                         group.MaxCurrentVersion,
@@ -187,6 +227,7 @@ public sealed class FixOrchestrator(
                 {
                     var advisoryLevels = string.Join(", ", effectiveGroup.AllAdvisories.Select(a => a.Severity).Distinct());
                     var allowedLevels = string.Join(", ", options.FixLevels.Select(s => s.ToCanonicalName()));
+                    logger.Debug("Fix", $"Skipping package '{effectiveGroup.PackageId}': severity levels [{advisoryLevels}] do not match --fix-levels [{allowedLevels}].");
                     results.Add(new PackageFixResult(
                         effectiveGroup.PackageId,
                         effectiveGroup.MaxCurrentVersion,
@@ -208,6 +249,7 @@ public sealed class FixOrchestrator(
             // If an earlier package fix already resolved this vulnerability transitively, skip redundant edits
             if (!options.DryRun && results.Any(r => r.Status == FixStatus.Fixed))
             {
+                logger.Debug("Fix", $"Checking if '{effectiveGroup.PackageId}' was already resolved transitively by an earlier fix...");
                 var currentVulns = await scanner.ScanAsync(effectiveSlnPath, options.ConfigFile, cancellationToken);
                 var currentGroup = currentVulns.FirstOrDefault(v => v.PackageId.Equals(effectiveGroup.PackageId, StringComparison.OrdinalIgnoreCase));
                 bool stillVulnerableInTargets = currentGroup != null && (
@@ -217,6 +259,7 @@ public sealed class FixOrchestrator(
 
                 if (!stillVulnerableInTargets)
                 {
+                    logger.Debug("Fix", $"Package '{effectiveGroup.PackageId}' was automatically resolved by a previous package upgrade.");
                     results.Add(new PackageFixResult(
                         effectiveGroup.PackageId,
                         effectiveGroup.MaxCurrentVersion,
@@ -235,9 +278,11 @@ public sealed class FixOrchestrator(
                 }
             }
 
+            logger.Debug("Fix", $"Resolving safe version for package '{effectiveGroup.PackageId}'...");
             var resolution = await resolver.ResolveSafeVersionAsync(effectiveGroup, options.AllowMajor, cancellationToken);
             if (!resolution.IsSafeFound)
             {
+                logger.Debug("Fix", $"No compatible safe version found for '{effectiveGroup.PackageId}': {resolution.SkipReason}");
                 results.Add(new PackageFixResult(
                     effectiveGroup.PackageId,
                     effectiveGroup.MaxCurrentVersion,
@@ -256,10 +301,12 @@ public sealed class FixOrchestrator(
             }
 
             var safeVersion = resolution.SafeVersion!;
+            logger.Debug("Fix", $"Safe version resolved for '{effectiveGroup.PackageId}': {safeVersion}");
 
             if (options.DryRun)
             {
                 var (plannedStrategy, plannedFiles) = PlanDryRun(effectiveGroup, safeVersion, affectedProjects);
+                logger.Debug("Fix", $"[DryRun] Planned strategy '{plannedStrategy}' for '{effectiveGroup.PackageId}' across {plannedFiles.Count} file(s).");
                 results.Add(new PackageFixResult(
                     effectiveGroup.PackageId,
                     effectiveGroup.MaxCurrentVersion,
@@ -280,6 +327,7 @@ public sealed class FixOrchestrator(
             // Real fix execution
             var relevantXmlFiles = GetRelevantXmlFiles(affectedProjects);
             var snapshotManager = new FileSnapshotManager();
+            logger.Debug("Fix", $"Capturing file snapshot for {relevantXmlFiles.Count} project/props file(s)...");
             snapshotManager.Capture(relevantXmlFiles);
 
             try
@@ -287,247 +335,262 @@ public sealed class FixOrchestrator(
                 string? primaryFailure = null;
                 bool primarySucceeded = false;
 
-            // Primary Strategy: Minimal direct update or parent update
-            if (effectiveGroup.HasDirect)
-            {
-                foreach (var occ in effectiveGroup.Occurrences.Where(o => o.IsDirect))
+                // Primary Strategy: Minimal direct update or parent update
+                if (effectiveGroup.HasDirect)
                 {
-                    var cpm = dependencyGraph.DetectCpm(occ.ProjectPath);
+                    logger.Debug("Fix", $"Applying Primary Strategy (DirectUpdate): Updating '{effectiveGroup.PackageId}' to '{safeVersion}' in direct references...");
+                    foreach (var occ in effectiveGroup.Occurrences.Where(o => o.IsDirect))
+                    {
+                        var cpm = dependencyGraph.DetectCpm(occ.ProjectPath);
+                        if (cpm.IsCpm && cpm.DirectoryPackagesPropsPath != null)
+                        {
+                            logger.Debug("Fix", $"Updating central PackageVersion in '{Path.GetFileName(cpm.DirectoryPackagesPropsPath)}' for '{effectiveGroup.PackageId}' -> '{safeVersion}'");
+                            xmlPatcher.UpdateOrAddPackageVersion(cpm.DirectoryPackagesPropsPath, effectiveGroup.PackageId, safeVersion.ToNormalizedString());
+                        }
+                        else
+                        {
+                            logger.Debug("Fix", $"Updating PackageReference in '{Path.GetFileName(occ.ProjectPath)}' for '{effectiveGroup.PackageId}' -> '{safeVersion}'");
+                            xmlPatcher.UpdateOrAddPackageReference(occ.ProjectPath, effectiveGroup.PackageId, safeVersion.ToNormalizedString());
+                        }
+                    }
+
+                    var (valSuccess, valError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, cancellationToken, logger);
+                    if (valSuccess)
+                    {
+                        primarySucceeded = true;
+                        var modified = snapshotManager.GetModifiedFiles(relevantXmlFiles);
+                        logger.Debug("Fix", $"Primary Strategy (DirectUpdate) succeeded for '{effectiveGroup.PackageId}'. Modified files: {string.Join(", ", modified)}");
+                        results.Add(new PackageFixResult(
+                            effectiveGroup.PackageId,
+                            effectiveGroup.MaxCurrentVersion,
+                            safeVersion,
+                            effectiveGroup.HasDirect,
+                            FixStatus.Fixed,
+                            FixStrategy.DirectUpdate,
+                            effectiveGroup.AllAdvisories,
+                            affectedProjects,
+                            modified,
+                            FallbackReason: null,
+                            Attempt1FailureReason: null,
+                            Attempt2FailureReason: null,
+                            SkipReason: null));
+                    }
+                    else
+                    {
+                        primaryFailure = valError;
+                        logger.Debug("Fix", $"Primary Strategy (DirectUpdate) validation failed: {primaryFailure}");
+                    }
+                }
+                else
+                {
+                    // Transitive: try parent update across all referencing projects
+                    logger.Debug("Fix", $"Applying Primary Strategy (ParentUpdate): Searching for parent packages of '{effectiveGroup.PackageId}'...");
+                    var parentCandidateMap = new Dictionary<string, (IReadOnlyList<NuGetVersion> Candidates, HashSet<string> ProjectPaths)>(StringComparer.OrdinalIgnoreCase);
+                    bool allParentsHaveCandidates = true;
+                    string? parentSkipReason = null;
+
+                    foreach (var occ in effectiveGroup.Occurrences)
+                    {
+                        var parents = dependencyGraph.FindDirectParents(occ.ProjectPath, occ.Framework, effectiveGroup.PackageId);
+                        logger.Debug("Fix", $"Project '{Path.GetFileName(occ.ProjectPath)}' ({occ.Framework}): found {parents.Count} direct parent(s) for '{effectiveGroup.PackageId}'.");
+                        if (parents.Count == 0)
+                        {
+                            allParentsHaveCandidates = false;
+                            parentSkipReason = $"No direct parents found in project assets for '{Path.GetFileName(occ.ProjectPath)}'.";
+                            break;
+                        }
+
+                        foreach (var parent in parents)
+                        {
+                            logger.Debug("Fix", $"Finding candidate versions for parent '{parent.ParentPackageId}' (Current: {parent.CurrentVersion})...");
+                            var candidates = await FindParentCandidateVersionsAsync(
+                                parent.ParentPackageId,
+                                parent.CurrentVersion,
+                                effectiveGroup.PackageId,
+                                safeVersion,
+                                occ.Framework,
+                                workingDir,
+                                options,
+                                outdatedMap,
+                                cancellationToken);
+
+                            logger.Debug("Fix", $"Parent '{parent.ParentPackageId}': found {candidates.Count} candidate version(s).");
+                            if (candidates.Count > 0)
+                            {
+                                var targetProj = !string.IsNullOrEmpty(parent.DeclaringProjectPath) ? parent.DeclaringProjectPath : occ.ProjectPath;
+                                if (!parentCandidateMap.TryGetValue(parent.ParentPackageId, out var existing))
+                                {
+                                    parentCandidateMap[parent.ParentPackageId] = (candidates, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { targetProj });
+                                }
+                                else
+                                {
+                                    existing.ProjectPaths.Add(targetProj);
+                                }
+                            }
+                            else
+                            {
+                                allParentsHaveCandidates = false;
+                                parentSkipReason = $"No newer version of direct parent '{parent.ParentPackageId}' was found to resolve '{effectiveGroup.PackageId}'.";
+                                break;
+                            }
+                        }
+                        if (!allParentsHaveCandidates) break;
+                    }
+
+                    if (allParentsHaveCandidates && parentCandidateMap.Count > 0)
+                    {
+                        var combinations = GetCandidateCombinations(parentCandidateMap);
+                        logger.Debug("Fix", $"Found {combinations.Count} parent combination(s) to test for '{effectiveGroup.PackageId}'.");
+                        foreach (var combination in combinations)
+                        {
+                            var comboStr = string.Join(", ", combination.Select(p => $"{p.Key} {p.Value}"));
+                            logger.Debug("Fix", $"Testing parent update combination: {comboStr}...");
+                            foreach (var (pId, pVer) in combination)
+                            {
+                                var projPaths = parentCandidateMap[pId].ProjectPaths;
+                                foreach (var projPath in projPaths)
+                                {
+                                    var cpm = dependencyGraph.DetectCpm(projPath);
+                                    if (cpm.IsCpm && cpm.DirectoryPackagesPropsPath != null)
+                                    {
+                                        if (!relevantXmlFiles.Contains(cpm.DirectoryPackagesPropsPath, StringComparer.OrdinalIgnoreCase))
+                                        {
+                                            relevantXmlFiles.Add(cpm.DirectoryPackagesPropsPath);
+                                            snapshotManager.Capture(new[] { cpm.DirectoryPackagesPropsPath });
+                                        }
+                                        xmlPatcher.UpdateOrAddPackageVersion(cpm.DirectoryPackagesPropsPath, pId, pVer.ToNormalizedString());
+                                    }
+                                    else
+                                    {
+                                        if (!relevantXmlFiles.Contains(projPath, StringComparer.OrdinalIgnoreCase))
+                                        {
+                                            relevantXmlFiles.Add(projPath);
+                                            snapshotManager.Capture(new[] { projPath });
+                                        }
+                                        xmlPatcher.UpdateOrAddPackageReference(projPath, pId, pVer.ToNormalizedString());
+                                    }
+                                }
+                            }
+
+                            var (valSuccess, valError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, cancellationToken, logger);
+                            if (valSuccess)
+                            {
+                                primarySucceeded = true;
+                                var modified = snapshotManager.GetModifiedFiles(relevantXmlFiles);
+                                var updatedParentInfo = string.Join(", ", combination.Select(p => $"{p.Key} -> {p.Value}"));
+                                logger.Debug("Fix", $"Primary Strategy (ParentUpdate) succeeded for '{effectiveGroup.PackageId}' with [{updatedParentInfo}]. Modified files: {string.Join(", ", modified)}");
+                                results.Add(new PackageFixResult(
+                                    effectiveGroup.PackageId,
+                                    effectiveGroup.MaxCurrentVersion,
+                                    safeVersion,
+                                    effectiveGroup.HasDirect,
+                                    FixStatus.Fixed,
+                                    FixStrategy.ParentUpdate,
+                                    effectiveGroup.AllAdvisories,
+                                    affectedProjects,
+                                    modified,
+                                    FallbackReason: null,
+                                    Attempt1FailureReason: null,
+                                    Attempt2FailureReason: null,
+                                    SkipReason: $"Транзитивная зависимость устранена обновлением родительского пакета: {updatedParentInfo}"));
+                                break;
+                            }
+
+                            snapshotManager.Rollback(relevantXmlFiles);
+                            primaryFailure = valError ?? "Parent package update did not resolve the vulnerability or failed validation.";
+                            logger.Debug("Fix", $"Parent candidate {comboStr} failed validation: {primaryFailure}. Trying next combination...");
+                        }
+                    }
+                    else
+                    {
+                        primaryFailure = parentSkipReason ?? "No parent package update within allowed versions brings safe version.";
+                        logger.Debug("Fix", $"Parent update not possible for '{effectiveGroup.PackageId}': {primaryFailure}");
+                    }
+                }
+
+                if (primarySucceeded)
+                {
+                    continue;
+                }
+
+                // Fallback Strategy: Pinning (per-project: CPM or .csproj)
+                logger.Debug("Fix", $"Rolling back primary changes. Attempting Fallback Strategy (Pinning) for '{effectiveGroup.PackageId}' -> '{safeVersion}'...");
+                snapshotManager.Rollback(relevantXmlFiles);
+
+                bool hasCpm = false;
+                bool hasNonCpm = false;
+
+                foreach (var projPath in affectedProjects)
+                {
+                    var cpm = dependencyGraph.DetectCpm(projPath);
                     if (cpm.IsCpm && cpm.DirectoryPackagesPropsPath != null)
                     {
+                        hasCpm = true;
+                        xmlPatcher.EnsureCentralTransitivePinning(cpm.DirectoryPackagesPropsPath);
                         xmlPatcher.UpdateOrAddPackageVersion(cpm.DirectoryPackagesPropsPath, effectiveGroup.PackageId, safeVersion.ToNormalizedString());
                     }
                     else
                     {
-                        xmlPatcher.UpdateOrAddPackageReference(occ.ProjectPath, effectiveGroup.PackageId, safeVersion.ToNormalizedString());
+                        hasNonCpm = true;
+                        xmlPatcher.UpdateOrAddPackageReference(projPath, effectiveGroup.PackageId, safeVersion.ToNormalizedString());
                     }
                 }
 
-                var (valSuccess, valError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, cancellationToken);
-                if (valSuccess)
+                FixStrategy pinStrategy = (hasCpm && !hasNonCpm) ? FixStrategy.CpmPin :
+                                          (!hasCpm && hasNonCpm) ? FixStrategy.CsprojPin :
+                                          FixStrategy.CpmPin;
+
+                logger.Debug("Fix", $"Validating Fallback Strategy ({pinStrategy}) for '{effectiveGroup.PackageId}'...");
+                var (pinSuccess, pinError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, cancellationToken, logger);
+                if (pinSuccess)
                 {
-                    primarySucceeded = true;
                     var modified = snapshotManager.GetModifiedFiles(relevantXmlFiles);
+                    logger.Debug("Fix", $"Fallback Strategy ({pinStrategy}) succeeded for '{effectiveGroup.PackageId}'. Modified files: {string.Join(", ", modified)}");
                     results.Add(new PackageFixResult(
                         effectiveGroup.PackageId,
                         effectiveGroup.MaxCurrentVersion,
                         safeVersion,
                         effectiveGroup.HasDirect,
                         FixStatus.Fixed,
-                        FixStrategy.DirectUpdate,
+                        pinStrategy,
                         effectiveGroup.AllAdvisories,
                         affectedProjects,
                         modified,
-                        FallbackReason: null,
+                        FallbackReason: primaryFailure,
                         Attempt1FailureReason: null,
                         Attempt2FailureReason: null,
                         SkipReason: null));
                 }
                 else
                 {
-                    primaryFailure = valError;
+                    logger.Debug("Fix", $"Fallback Strategy failed for '{effectiveGroup.PackageId}': {pinError}. Rolling back all changes.");
+                    snapshotManager.Rollback(relevantXmlFiles);
+                    results.Add(new PackageFixResult(
+                        effectiveGroup.PackageId,
+                        effectiveGroup.MaxCurrentVersion,
+                        safeVersion,
+                        effectiveGroup.HasDirect,
+                        FixStatus.Failed,
+                        FixStrategy.None,
+                        effectiveGroup.AllAdvisories,
+                        affectedProjects,
+                        Array.Empty<string>(),
+                        FallbackReason: null,
+                        Attempt1FailureReason: primaryFailure,
+                        Attempt2FailureReason: pinError,
+                        SkipReason: null));
                 }
             }
-            else
+            catch
             {
-                // Transitive: try parent update across all referencing projects
-                var parentCandidateMap = new Dictionary<string, (IReadOnlyList<NuGetVersion> Candidates, HashSet<string> ProjectPaths)>(StringComparer.OrdinalIgnoreCase);
-                bool allParentsHaveCandidates = true;
-                string? parentSkipReason = null;
-
-                foreach (var occ in effectiveGroup.Occurrences)
-                {
-                    var parents = dependencyGraph.FindDirectParents(occ.ProjectPath, occ.Framework, effectiveGroup.PackageId);
-                    if (parents.Count == 0)
-                    {
-                        allParentsHaveCandidates = false;
-                        parentSkipReason = $"No direct parents found in project assets for '{Path.GetFileName(occ.ProjectPath)}'.";
-                        break;
-                    }
-
-                    foreach (var parent in parents)
-                    {
-                        var candidates = await FindParentCandidateVersionsAsync(
-                            parent.ParentPackageId,
-                            parent.CurrentVersion,
-                            effectiveGroup.PackageId,
-                            safeVersion,
-                            occ.Framework,
-                            workingDir,
-                            options,
-                            outdatedMap,
-                            cancellationToken);
-
-                        if (candidates.Count > 0)
-                        {
-                            var targetProj = !string.IsNullOrEmpty(parent.DeclaringProjectPath) ? parent.DeclaringProjectPath : occ.ProjectPath;
-                            if (!parentCandidateMap.TryGetValue(parent.ParentPackageId, out var existing))
-                            {
-                                parentCandidateMap[parent.ParentPackageId] = (candidates, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { targetProj });
-                            }
-                            else
-                            {
-                                existing.ProjectPaths.Add(targetProj);
-                            }
-                        }
-                        else
-                        {
-                            allParentsHaveCandidates = false;
-                            parentSkipReason = $"No newer version of direct parent '{parent.ParentPackageId}' was found to resolve '{effectiveGroup.PackageId}'.";
-                            break;
-                        }
-                    }
-                    if (!allParentsHaveCandidates) break;
-                }
-
-                if (allParentsHaveCandidates && parentCandidateMap.Count > 0)
-                {
-                    var combinations = GetCandidateCombinations(parentCandidateMap);
-                    foreach (var combination in combinations)
-                    {
-                        foreach (var (pId, pVer) in combination)
-                        {
-                            var projPaths = parentCandidateMap[pId].ProjectPaths;
-                            foreach (var projPath in projPaths)
-                            {
-                                var cpm = dependencyGraph.DetectCpm(projPath);
-                                if (cpm.IsCpm && cpm.DirectoryPackagesPropsPath != null)
-                                {
-                                    if (!relevantXmlFiles.Contains(cpm.DirectoryPackagesPropsPath, StringComparer.OrdinalIgnoreCase))
-                                    {
-                                        relevantXmlFiles.Add(cpm.DirectoryPackagesPropsPath);
-                                        snapshotManager.Capture(new[] { cpm.DirectoryPackagesPropsPath });
-                                    }
-                                    xmlPatcher.UpdateOrAddPackageVersion(cpm.DirectoryPackagesPropsPath, pId, pVer.ToNormalizedString());
-                                }
-                                else
-                                {
-                                    if (!relevantXmlFiles.Contains(projPath, StringComparer.OrdinalIgnoreCase))
-                                    {
-                                        relevantXmlFiles.Add(projPath);
-                                        snapshotManager.Capture(new[] { projPath });
-                                    }
-                                    xmlPatcher.UpdateOrAddPackageReference(projPath, pId, pVer.ToNormalizedString());
-                                }
-                            }
-                        }
-
-                        var (valSuccess, valError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, cancellationToken);
-                        if (valSuccess)
-                        {
-                            primarySucceeded = true;
-                            var modified = snapshotManager.GetModifiedFiles(relevantXmlFiles);
-                            var updatedParentInfo = string.Join(", ", combination.Select(p => $"{p.Key} -> {p.Value}"));
-                            results.Add(new PackageFixResult(
-                                effectiveGroup.PackageId,
-                                effectiveGroup.MaxCurrentVersion,
-                                safeVersion,
-                                effectiveGroup.HasDirect,
-                                FixStatus.Fixed,
-                                FixStrategy.ParentUpdate,
-                                effectiveGroup.AllAdvisories,
-                                affectedProjects,
-                                modified,
-                                FallbackReason: null,
-                                Attempt1FailureReason: null,
-                                Attempt2FailureReason: null,
-                                SkipReason: $"Транзитивная зависимость устранена обновлением родительского пакета: {updatedParentInfo}"));
-                            break;
-                        }
-
-                        snapshotManager.Rollback(relevantXmlFiles);
-                        primaryFailure = valError ?? "Parent package update did not resolve the vulnerability or failed validation.";
-
-                        if (options.Verbose)
-                        {
-                            var comboStr = string.Join(", ", combination.Select(p => $"{p.Key} {p.Value}"));
-                            Console.WriteLine($"[Parent Candidate] {comboStr} failed validation: {primaryFailure}. Trying next compatible version...");
-                        }
-                    }
-                }
-                else
-                {
-                    primaryFailure = parentSkipReason ?? "No parent package update within allowed versions brings safe version.";
-                }
-            }
-
-            if (primarySucceeded)
-            {
-                continue;
-            }
-
-            // Fallback Strategy: Pinning (per-project: CPM or .csproj)
-            snapshotManager.Rollback(relevantXmlFiles);
-
-            bool hasCpm = false;
-            bool hasNonCpm = false;
-
-            foreach (var projPath in affectedProjects)
-            {
-                var cpm = dependencyGraph.DetectCpm(projPath);
-                if (cpm.IsCpm && cpm.DirectoryPackagesPropsPath != null)
-                {
-                    hasCpm = true;
-                    xmlPatcher.EnsureCentralTransitivePinning(cpm.DirectoryPackagesPropsPath);
-                    xmlPatcher.UpdateOrAddPackageVersion(cpm.DirectoryPackagesPropsPath, effectiveGroup.PackageId, safeVersion.ToNormalizedString());
-                }
-                else
-                {
-                    hasNonCpm = true;
-                    xmlPatcher.UpdateOrAddPackageReference(projPath, effectiveGroup.PackageId, safeVersion.ToNormalizedString());
-                }
-            }
-
-            FixStrategy pinStrategy = (hasCpm && !hasNonCpm) ? FixStrategy.CpmPin :
-                                      (!hasCpm && hasNonCpm) ? FixStrategy.CsprojPin :
-                                      FixStrategy.CpmPin;
-
-            var (pinSuccess, pinError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, cancellationToken);
-            if (pinSuccess)
-            {
-                var modified = snapshotManager.GetModifiedFiles(relevantXmlFiles);
-                results.Add(new PackageFixResult(
-                    effectiveGroup.PackageId,
-                    effectiveGroup.MaxCurrentVersion,
-                    safeVersion,
-                    effectiveGroup.HasDirect,
-                    FixStatus.Fixed,
-                    pinStrategy,
-                    effectiveGroup.AllAdvisories,
-                    affectedProjects,
-                    modified,
-                    FallbackReason: primaryFailure,
-                    Attempt1FailureReason: null,
-                    Attempt2FailureReason: null,
-                    SkipReason: null));
-            }
-            else
-            {
+                logger.Debug("Fix", $"Exception occurred while processing '{effectiveGroup.PackageId}'. Rolling back changes.");
                 snapshotManager.Rollback(relevantXmlFiles);
-                results.Add(new PackageFixResult(
-                    effectiveGroup.PackageId,
-                    effectiveGroup.MaxCurrentVersion,
-                    safeVersion,
-                    effectiveGroup.HasDirect,
-                    FixStatus.Failed,
-                    FixStrategy.None,
-                    effectiveGroup.AllAdvisories,
-                    affectedProjects,
-                    Array.Empty<string>(),
-                    FallbackReason: null,
-                    Attempt1FailureReason: primaryFailure,
-                    Attempt2FailureReason: pinError,
-                    SkipReason: null));
+                throw;
             }
         }
-        catch
-        {
-            snapshotManager.Rollback(relevantXmlFiles);
-            throw;
-        }
-    }
 
-    return new OrchestrationSummary(originalSlnPath, DateTimeOffset.Now, options.DryRun, results);
+        logger.Debug("Fix", $"Completed processing of all packages. Returning {results.Count} result(s).");
+        return new OrchestrationSummary(originalSlnPath, DateTimeOffset.Now, options.DryRun, results);
     }
 
     private (FixStrategy Strategy, IReadOnlyList<string> Files) PlanDryRun(
@@ -694,7 +757,7 @@ public sealed class FixOrchestrator(
         string packageId,
         bool skipTests,
         CancellationToken cancellationToken) =>
-        ValidateFixAsync(slnPath, packageId, skipTests, skipTestProjects: false, configFile: "", cancellationToken);
+        ValidateFixAsync(slnPath, packageId, skipTests, skipTestProjects: false, configFile: "", cancellationToken, null);
 
     public Task<(bool Success, string? ErrorMessage)> ValidateFixAsync(
         string slnPath,
@@ -702,7 +765,16 @@ public sealed class FixOrchestrator(
         bool skipTests,
         bool skipTestProjects,
         CancellationToken cancellationToken) =>
-        ValidateFixAsync(slnPath, packageId, skipTests, skipTestProjects, configFile: "", cancellationToken);
+        ValidateFixAsync(slnPath, packageId, skipTests, skipTestProjects, configFile: "", cancellationToken, null);
+
+    public Task<(bool Success, string? ErrorMessage)> ValidateFixAsync(
+        string slnPath,
+        string packageId,
+        bool skipTests,
+        bool skipTestProjects,
+        string configFile,
+        CancellationToken cancellationToken) =>
+        ValidateFixAsync(slnPath, packageId, skipTests, skipTestProjects, configFile, cancellationToken, null);
 
     public async Task<(bool Success, string? ErrorMessage)> ValidateFixAsync(
         string slnPath,
@@ -710,32 +782,51 @@ public sealed class FixOrchestrator(
         bool skipTests,
         bool skipTestProjects,
         string configFile,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IAppLogger? logger)
     {
+        var log = logger ?? _logger ?? NullAppLogger.Instance;
         var workingDir = Path.GetDirectoryName(slnPath)!;
         var configArg = !string.IsNullOrWhiteSpace(configFile) ? $" --configfile \"{configFile}\"" : "";
 
+        log.Debug("Validate", $"Running validation 'dotnet restore' for '{packageId}'...");
         var restoreResult = await runner.RunAsync(workingDir, $"restore \"{slnPath}\"{configArg}", cancellationToken);
         if (!restoreResult.Success)
         {
-            return (false, $"dotnet restore failed: {FormatError(restoreResult)}");
+            var err = $"dotnet restore failed: {FormatError(restoreResult)}";
+            log.Debug("Validate", err);
+            return (false, err);
         }
+        log.Debug("Validate", "Validation 'dotnet restore' succeeded.");
 
+        log.Debug("Validate", $"Running validation 'dotnet build --no-restore' for '{packageId}'...");
         var buildResult = await runner.RunAsync(workingDir, $"build --no-restore \"{slnPath}\"", cancellationToken);
         if (!buildResult.Success)
         {
-            return (false, $"dotnet build failed: {FormatError(buildResult)}");
+            var err = $"dotnet build failed: {FormatError(buildResult)}";
+            log.Debug("Validate", err);
+            return (false, err);
         }
+        log.Debug("Validate", "Validation 'dotnet build' succeeded.");
 
         if (!skipTests)
         {
+            log.Debug("Validate", $"Running validation 'dotnet test --no-build' for '{packageId}'...");
             var testResult = await runner.RunAsync(workingDir, $"test --no-build \"{slnPath}\"", cancellationToken);
             if (!testResult.Success)
             {
-                return (false, $"dotnet test failed: {FormatError(testResult)}");
+                var err = $"dotnet test failed: {FormatError(testResult)}";
+                log.Debug("Validate", err);
+                return (false, err);
             }
+            log.Debug("Validate", "Validation 'dotnet test' succeeded.");
+        }
+        else
+        {
+            log.Debug("Validate", "Skipping validation tests (--skip-tests is set).");
         }
 
+        log.Debug("Validate", $"Re-scanning solution to verify fix for '{packageId}'...");
         var reScanGroups = await scanner.ScanAsync(slnPath, configFile, cancellationToken);
         var matchingGroup = reScanGroups.FirstOrDefault(g => g.PackageId.Equals(packageId, StringComparison.OrdinalIgnoreCase));
         if (matchingGroup != null)
@@ -746,10 +837,13 @@ public sealed class FixOrchestrator(
 
             if (remainingOccurrences.Count > 0)
             {
-                return (false, $"Vulnerability for '{packageId}' was not resolved according to dotnet list package.");
+                var err = $"Vulnerability for '{packageId}' was not resolved according to dotnet list package.";
+                log.Debug("Validate", err);
+                return (false, err);
             }
         }
 
+        log.Debug("Validate", $"Fix validation passed for '{packageId}'.");
         return (true, null);
     }
 
