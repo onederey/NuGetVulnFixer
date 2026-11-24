@@ -4,7 +4,7 @@ namespace NuGetVulnFixer;
 
 public static class TestProjectDetector
 {
-    public static bool IsTestProject(string projectPath)
+    public static bool IsTestProject(string projectPath, string? slnDir = null)
     {
         if (string.IsNullOrWhiteSpace(projectPath)) return false;
 
@@ -19,13 +19,10 @@ public static class TestProjectDetector
                 var content = File.ReadAllText(projectPath);
 
                 // Explicit IsTestProject property
-                if (content.Contains("<IsTestProject>false</IsTestProject>", StringComparison.OrdinalIgnoreCase))
+                var isTestMatch = Regex.Match(content, @"<IsTestProject[^>]*>\s*(true|false)\s*</IsTestProject>", RegexOptions.IgnoreCase);
+                if (isTestMatch.Success)
                 {
-                    return false;
-                }
-                if (content.Contains("<IsTestProject>true</IsTestProject>", StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
+                    return bool.Parse(isTestMatch.Groups[1].Value);
                 }
 
                 // Check Sdk attribute
@@ -36,8 +33,7 @@ public static class TestProjectDetector
                 }
 
                 // Check common test packages
-                if (content.Contains("Microsoft.NET.Test.Sdk", StringComparison.OrdinalIgnoreCase) ||
-                    content.Contains("xunit", StringComparison.OrdinalIgnoreCase) ||
+                if (content.Contains("xunit", StringComparison.OrdinalIgnoreCase) ||
                     content.Contains("NUnit", StringComparison.OrdinalIgnoreCase) ||
                     content.Contains("MSTest.TestFramework", StringComparison.OrdinalIgnoreCase) ||
                     content.Contains("MSTest.TestAdapter", StringComparison.OrdinalIgnoreCase) ||
@@ -68,8 +64,22 @@ public static class TestProjectDetector
             return true;
         }
 
-        // 3. Check directory structure (e.g. /tests/, /test/)
-        var normalizedDir = dirName.Replace('\\', '/').ToLowerInvariant();
+        // 3. Check directory structure (e.g. /tests/, /test/, /specs/) relative to solution or immediate parents
+        string relativeDir;
+        if (!string.IsNullOrEmpty(slnDir))
+        {
+            relativeDir = Path.GetRelativePath(slnDir, dirName);
+        }
+        else
+        {
+            // Take at most the last 3 directory segments (e.g. ".../tests/UnitTests") to avoid false positives
+            // from upper-level path segments such as "C:\test\repo" or "/home/runner/work/tests/app"
+            var allSegs = dirName.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+            var takeCount = Math.Min(3, allSegs.Length);
+            relativeDir = string.Join('/', allSegs.TakeLast(takeCount));
+        }
+
+        var normalizedDir = relativeDir.Replace('\\', '/').ToLowerInvariant();
         var dirSegments = normalizedDir.Split('/', StringSplitOptions.RemoveEmptyEntries);
         if (dirSegments.Any(s => s is "test" or "tests" or "testing" or "specs"))
         {

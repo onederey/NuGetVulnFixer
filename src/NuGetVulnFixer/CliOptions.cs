@@ -104,6 +104,11 @@ public sealed record CliOptions(
                 var tokens = new List<string>();
                 while (i + 1 < args.Length && !args[i + 1].StartsWith('-'))
                 {
+                    var nextToken = args[i + 1];
+                    if (nextToken.EndsWith(".sln", StringComparison.OrdinalIgnoreCase) || !IsSeverityToken(nextToken))
+                    {
+                        break;
+                    }
                     tokens.Add(args[++i]);
                 }
                 if (tokens.Count == 0)
@@ -154,7 +159,9 @@ public sealed record CliOptions(
         string resolvedSlnPath;
         if (Directory.Exists(slnArg))
         {
-            var slnFiles = Directory.GetFiles(slnArg, "*.sln", SearchOption.TopDirectoryOnly);
+            var slnFiles = Directory.GetFiles(slnArg, "*.sln", SearchOption.TopDirectoryOnly)
+                .Where(f => !Path.GetFileName(f).StartsWith(".tmp_", StringComparison.OrdinalIgnoreCase))
+                .ToArray();
             if (slnFiles.Length == 0)
             {
                 throw new FileNotFoundException($"No .sln file found in directory '{slnArg}'.");
@@ -204,6 +211,12 @@ public sealed record CliOptions(
             skipTestProjects,
             skipTestSolutions,
             resolvedConfigFile);
+    }
+
+    private static bool IsSeverityToken(string token)
+    {
+        var parts = token.Split(new[] { ' ', ',', ';', '|' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return parts.Length > 0 && parts.All(p => VulnerabilitySeverityParser.TryParse(p, out _));
     }
 }
 

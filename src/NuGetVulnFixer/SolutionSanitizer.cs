@@ -35,6 +35,19 @@ public sealed class SolutionSanitizer : IDisposable
         var sanitizedContent = SanitizeSlnText(text);
         var slnDir = Path.GetDirectoryName(Path.GetFullPath(slnPath))!;
         var fileName = Path.GetFileNameWithoutExtension(slnPath);
+
+        try
+        {
+            var staleTmpSlns = Directory.GetFiles(slnDir, $".tmp_{fileName}_*.sln");
+            foreach (var stale in staleTmpSlns)
+            {
+                File.Delete(stale);
+            }
+        }
+        catch
+        {
+        }
+
         var tempSlnPath = Path.Combine(slnDir, $".tmp_{fileName}_{Guid.NewGuid():N}.sln");
 
         File.WriteAllText(tempSlnPath, sanitizedContent);

@@ -65,7 +65,7 @@ public sealed class FixOrchestrator(
         {
             var slnText = await File.ReadAllTextAsync(effectiveSlnPath, cancellationToken);
             var projPaths = SolutionProjectExtractor.GetProjectPaths(slnText, workingDir);
-            if (projPaths.Any(TestProjectDetector.IsTestProject))
+            if (projPaths.Any(p => TestProjectDetector.IsTestProject(p, workingDir)))
             {
                 if (options.Verbose)
                 {
@@ -123,6 +123,10 @@ public sealed class FixOrchestrator(
                 options.ConfigFile,
                 cancellationToken);
         }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
         catch
         {
         }
@@ -134,7 +138,7 @@ public sealed class FixOrchestrator(
             if (options.SkipTestProjects)
             {
                 var nonTestOccurrences = group.Occurrences
-                    .Where(o => !TestProjectDetector.IsTestProject(o.ProjectPath))
+                    .Where(o => !TestProjectDetector.IsTestProject(o.ProjectPath, workingDir))
                     .ToList();
 
                 if (nonTestOccurrences.Count == 0)
@@ -206,7 +210,7 @@ public sealed class FixOrchestrator(
                 var currentGroup = currentVulns.FirstOrDefault(v => v.PackageId.Equals(effectiveGroup.PackageId, StringComparison.OrdinalIgnoreCase));
                 bool stillVulnerableInTargets = currentGroup != null && (
                     options.SkipTestProjects
-                        ? currentGroup.Occurrences.Any(o => !TestProjectDetector.IsTestProject(o.ProjectPath))
+                        ? currentGroup.Occurrences.Any(o => !TestProjectDetector.IsTestProject(o.ProjectPath, workingDir))
                         : true);
 
                 if (!stillVulnerableInTargets)
@@ -276,8 +280,10 @@ public sealed class FixOrchestrator(
             var snapshotManager = new FileSnapshotManager();
             snapshotManager.Capture(relevantXmlFiles);
 
-            string? primaryFailure = null;
-            bool primarySucceeded = false;
+            try
+            {
+                string? primaryFailure = null;
+                bool primarySucceeded = false;
 
             // Primary Strategy: Minimal direct update or parent update
             if (effectiveGroup.HasDirect)
@@ -502,8 +508,14 @@ public sealed class FixOrchestrator(
                     SkipReason: null));
             }
         }
+        catch
+        {
+            snapshotManager.Rollback(relevantXmlFiles);
+            throw;
+        }
+    }
 
-        return new OrchestrationSummary(originalSlnPath, DateTimeOffset.Now, options.DryRun, results);
+    return new OrchestrationSummary(originalSlnPath, DateTimeOffset.Now, options.DryRun, results);
     }
 
     private (FixStrategy Strategy, IReadOnlyList<string> Files) PlanDryRun(
@@ -567,7 +579,22 @@ public sealed class FixOrchestrator(
         IReadOnlyDictionary<string, NuGetVersion> outdatedMap,
         CancellationToken cancellationToken)
     {
-        // 1. Priority 1: check dotnet list package --outdated (supports Azure DevOps Artifacts & private feeds via credential providers)
+        // 1. Priority 1: check nuspec dependency tree directly for minimal compatible version
+        var (compVer, _) = await dependencyGraph.FindCompatibleParentUpdateAsync(
+            parentPackageId,
+            currentParentVersion,
+            transitivePackageId,
+            safeTransitiveVersion,
+            projectFramework,
+            options.AllowMajor,
+            cancellationToken);
+
+        if (compVer != null)
+        {
+            return compVer;
+        }
+
+        // 2. Priority 2: check dotnet list package --outdated (supports Azure DevOps Artifacts & private feeds via credential providers)
         if (outdatedMap.TryGetValue(parentPackageId, out var outdatedVersion) && outdatedVersion > currentParentVersion)
         {
             if (options.AllowMajor || outdatedVersion.Major == currentParentVersion.Major)
@@ -576,7 +603,7 @@ public sealed class FixOrchestrator(
             }
         }
 
-        // 2. Priority 2: check remote feed versions directly via packageClient
+        // 3. Priority 3: check remote feed versions directly via packageClient
         try
         {
             var allVersions = await resolver.PackageClient.GetPackageVersionsAsync(parentPackageId, cancellationToken);
@@ -594,16 +621,7 @@ public sealed class FixOrchestrator(
         {
         }
 
-        // 3. Priority 3: check nuspec dependency tree
-        var (compVer, _) = await dependencyGraph.FindCompatibleParentUpdateAsync(
-            parentPackageId,
-            currentParentVersion,
-            transitivePackageId,
-            safeTransitiveVersion,
-            projectFramework,
-            cancellationToken);
-
-        return compVer;
+        return null;
     }
 
     public Task<(bool Success, string? ErrorMessage)> ValidateFixAsync(
@@ -658,7 +676,7 @@ public sealed class FixOrchestrator(
         if (matchingGroup != null)
         {
             var remainingOccurrences = skipTestProjects
-                ? matchingGroup.Occurrences.Where(o => !TestProjectDetector.IsTestProject(o.ProjectPath)).ToList()
+                ? matchingGroup.Occurrences.Where(o => !TestProjectDetector.IsTestProject(o.ProjectPath, workingDir)).ToList()
                 : matchingGroup.Occurrences.ToList();
 
             if (remainingOccurrences.Count > 0)
@@ -676,6 +694,9 @@ public sealed class FixOrchestrator(
         var lines = combined.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
             .Where(l => l.Contains("error", StringComparison.OrdinalIgnoreCase) ||
                         l.Contains("failed", StringComparison.OrdinalIgnoreCase) ||
+                        l.Contains("ошибка", StringComparison.OrdinalIgnoreCase) ||
+                        l.Contains("сбой", StringComparison.OrdinalIgnoreCase) ||
+                        l.Contains("не пройдено", StringComparison.OrdinalIgnoreCase) ||
                         l.Contains("NU1", StringComparison.OrdinalIgnoreCase) ||
                         l.Contains("CS", StringComparison.OrdinalIgnoreCase))
             .Take(3)
@@ -684,6 +705,19 @@ public sealed class FixOrchestrator(
         if (lines.Count > 0)
         {
             return string.Join("; ", lines);
+        }
+
+        if (!string.IsNullOrWhiteSpace(result.StandardError))
+        {
+            var errTrimmed = result.StandardError.Trim();
+            return errTrimmed.Length > 300 ? errTrimmed[..300] + "..." : errTrimmed;
+        }
+
+        var allLines = combined.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        if (allLines.Length > 0)
+        {
+            var lastLines = string.Join("; ", allLines.TakeLast(3));
+            return lastLines.Length > 300 ? lastLines[..300] + "..." : lastLines;
         }
 
         return combined.Length > 200 ? combined[..200] + "..." : combined;

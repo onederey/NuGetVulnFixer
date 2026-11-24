@@ -89,15 +89,17 @@ public sealed class XmlProjectPatcher
                                          GetAttribute(e, "Condition") == null)
                 ?? doc.Descendants().FirstOrDefault(e => e.Name.LocalName.Equals("ItemGroup", StringComparison.OrdinalIgnoreCase));
 
+            var root = doc.Root ?? throw new InvalidOperationException($"Invalid XML root in {propsPath}");
+            var ns = root.Name.Namespace;
+
             if (targetItemGroup == null)
             {
-                var root = doc.Root ?? throw new InvalidOperationException($"Invalid XML root in {propsPath}");
                 var projectIndent = GetIndentBefore(root.Elements().FirstOrDefault()) ?? "  ";
-                targetItemGroup = new XElement("ItemGroup");
+                targetItemGroup = new XElement(ns + "ItemGroup");
                 InsertElementWithIndent(root, targetItemGroup, projectIndent, eol);
             }
 
-            var newElement = new XElement("PackageVersion",
+            var newElement = new XElement(ns + "PackageVersion",
                 new XAttribute("Include", packageId),
                 new XAttribute("Version", newVersion));
 
@@ -129,15 +131,17 @@ public sealed class XmlProjectPatcher
                                      e.Elements().Any(c => c.Name.LocalName.Equals("ManagePackageVersionsCentrally", StringComparison.OrdinalIgnoreCase)))
                 ?? doc.Descendants().FirstOrDefault(e => e.Name.LocalName.Equals("PropertyGroup", StringComparison.OrdinalIgnoreCase));
 
+            var root = doc.Root ?? throw new InvalidOperationException($"Invalid XML root in {propsPath}");
+            var ns = root.Name.Namespace;
+
             if (propertyGroup == null)
             {
-                var root = doc.Root ?? throw new InvalidOperationException($"Invalid XML root in {propsPath}");
                 var projectIndent = GetIndentBefore(root.Elements().FirstOrDefault()) ?? "  ";
-                propertyGroup = new XElement("PropertyGroup");
+                propertyGroup = new XElement(ns + "PropertyGroup");
                 InsertElementWithIndent(root, propertyGroup, projectIndent, eol);
             }
 
-            var newElement = new XElement("CentralPackageTransitivePinningEnabled", "true");
+            var newElement = new XElement(ns + "CentralPackageTransitivePinningEnabled", "true");
             InsertIntoPropertyGroup(propertyGroup, newElement, eol);
         }
 
@@ -184,15 +188,17 @@ public sealed class XmlProjectPatcher
                                          GetAttribute(e, "Condition") == null)
                 ?? doc.Descendants().FirstOrDefault(e => e.Name.LocalName.Equals("ItemGroup", StringComparison.OrdinalIgnoreCase));
 
+            var root = doc.Root ?? throw new InvalidOperationException($"Invalid XML root in {csprojPath}");
+            var ns = root.Name.Namespace;
+
             if (targetItemGroup == null)
             {
-                var root = doc.Root ?? throw new InvalidOperationException($"Invalid XML root in {csprojPath}");
                 var projectIndent = GetIndentBefore(root.Elements().FirstOrDefault()) ?? "  ";
-                targetItemGroup = new XElement("ItemGroup");
+                targetItemGroup = new XElement(ns + "ItemGroup");
                 InsertElementWithIndent(root, targetItemGroup, projectIndent, eol);
             }
 
-            var newElement = new XElement("PackageReference",
+            var newElement = new XElement(ns + "PackageReference",
                 new XAttribute("Include", packageId),
                 new XAttribute("Version", newVersion));
 

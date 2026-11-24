@@ -46,3 +46,6 @@ project.assets.json
 
 ## Crash/report files
 vuln-fix-report*.md
+
+## Temporary solution files
+.tmp_*.sln

@@ -320,17 +320,19 @@ public sealed class DependencyGraph(INuGetPackageClient packageClient)
         string transitivePackageId,
         NuGetVersion safeTransitiveVersion,
         string projectFramework,
+        bool allowMajor = false,
         CancellationToken cancellationToken = default)
     {
         var allVersions = await packageClient.GetPackageVersionsAsync(parentId, cancellationToken);
         var candidates = allVersions
-            .Where(v => !v.IsPrerelease && v.Major == currentParentVersion.Major && v > currentParentVersion)
+            .Where(v => !v.IsPrerelease && (allowMajor || v.Major == currentParentVersion.Major) && v > currentParentVersion)
             .OrderBy(v => v)
             .ToList();
 
         if (candidates.Count == 0)
         {
-            return (null, $"No newer versions of direct parent '{parentId}' found within major version {currentParentVersion.Major}.");
+            var majorScope = allowMajor ? "" : $" within major version {currentParentVersion.Major}";
+            return (null, $"No newer versions of direct parent '{parentId}' found{majorScope}.");
         }
 
         NuGetFramework? targetFramework = null;
