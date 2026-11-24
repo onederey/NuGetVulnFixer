@@ -352,9 +352,12 @@ public sealed class DependencyGraph(INuGetPackageClient packageClient)
             PackageDependencyGroup? matchedGroup = null;
             if (targetFramework != null)
             {
-                matchedGroup = groups.FirstOrDefault(g => DefaultCompatibilityProvider.Instance.IsCompatible(targetFramework, g.TargetFramework));
+                matchedGroup = groups.FirstOrDefault(g => g.TargetFramework.IsAny || DefaultCompatibilityProvider.Instance.IsCompatible(targetFramework, g.TargetFramework));
             }
-            matchedGroup ??= groups.FirstOrDefault();
+            else
+            {
+                matchedGroup = groups.FirstOrDefault();
+            }
 
             if (matchedGroup == null) continue;
 

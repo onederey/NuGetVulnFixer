@@ -31,15 +31,17 @@ public static class Program
 
         try
         {
+            var slnDir = Path.GetDirectoryName(options.SlnPath)!;
             var runner = new DotnetRunner(options.Verbose);
             var scanner = new VulnerabilityScanner(runner);
-            var feedClient = new NuGetFeedClient(Path.GetDirectoryName(options.SlnPath)!, options.ConfigFile, options.Verbose);
-            var resolver = new NuGetVersionResolver(feedClient);
+            var feedClient = new NuGetFeedClient(slnDir, options.ConfigFile, options.Verbose);
+            var packageSearchResolver = new DotnetPackageSearchResolver(runner);
+            var resolver = new NuGetVersionResolver(feedClient, packageSearchResolver, slnDir, options.ConfigFile);
             var dependencyGraph = new DependencyGraph(feedClient);
             var xmlPatcher = new XmlProjectPatcher();
             var outdatedResolver = new DotnetOutdatedPackageResolver(runner);
 
-            var orchestrator = new FixOrchestrator(runner, scanner, resolver, dependencyGraph, xmlPatcher, outdatedResolver);
+            var orchestrator = new FixOrchestrator(runner, scanner, resolver, dependencyGraph, xmlPatcher, outdatedResolver, packageSearchResolver);
             var summary = await orchestrator.RunAsync(options, cts.Token);
 
             PrintSummaryTable(summary);

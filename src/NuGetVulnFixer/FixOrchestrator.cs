@@ -47,9 +47,11 @@ public sealed class FixOrchestrator(
     NuGetVersionResolver resolver,
     DependencyGraph dependencyGraph,
     XmlProjectPatcher xmlPatcher,
-    IOutdatedPackageResolver? outdatedResolver = null)
+    IOutdatedPackageResolver? outdatedResolver = null,
+    IPackageSearchResolver? packageSearchResolver = null)
 {
     private readonly IOutdatedPackageResolver _outdatedResolver = outdatedResolver ?? new DotnetOutdatedPackageResolver(runner);
+    private readonly IPackageSearchResolver _packageSearchResolver = packageSearchResolver ?? new DotnetPackageSearchResolver(runner);
 
     public async Task<OrchestrationSummary> RunAsync(CliOptions options, CancellationToken cancellationToken = default)
     {
@@ -329,8 +331,8 @@ public sealed class FixOrchestrator(
             else
             {
                 // Transitive: try parent update across all referencing projects
-                var parentUpdates = new Dictionary<string, (string ParentId, NuGetVersion Version, HashSet<string> ProjectPaths)>(StringComparer.OrdinalIgnoreCase);
-                bool allParentsHaveFix = true;
+                var parentCandidateMap = new Dictionary<string, (IReadOnlyList<NuGetVersion> Candidates, HashSet<string> ProjectPaths)>(StringComparer.OrdinalIgnoreCase);
+                bool allParentsHaveCandidates = true;
                 string? parentSkipReason = null;
 
                 foreach (var occ in effectiveGroup.Occurrences)
@@ -338,99 +340,109 @@ public sealed class FixOrchestrator(
                     var parents = dependencyGraph.FindDirectParents(occ.ProjectPath, occ.Framework, effectiveGroup.PackageId);
                     if (parents.Count == 0)
                     {
-                        allParentsHaveFix = false;
+                        allParentsHaveCandidates = false;
                         parentSkipReason = $"No direct parents found in project assets for '{Path.GetFileName(occ.ProjectPath)}'.";
                         break;
                     }
 
                     foreach (var parent in parents)
                     {
-                        var compVer = await FindParentCandidateVersionAsync(
+                        var candidates = await FindParentCandidateVersionsAsync(
                             parent.ParentPackageId,
                             parent.CurrentVersion,
                             effectiveGroup.PackageId,
                             safeVersion,
                             occ.Framework,
+                            workingDir,
                             options,
                             outdatedMap,
                             cancellationToken);
 
-                        if (compVer != null)
+                        if (candidates.Count > 0)
                         {
                             var targetProj = !string.IsNullOrEmpty(parent.DeclaringProjectPath) ? parent.DeclaringProjectPath : occ.ProjectPath;
-                            if (!parentUpdates.TryGetValue(parent.ParentPackageId, out var existing))
+                            if (!parentCandidateMap.TryGetValue(parent.ParentPackageId, out var existing))
                             {
-                                parentUpdates[parent.ParentPackageId] = (parent.ParentPackageId, compVer, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { targetProj });
+                                parentCandidateMap[parent.ParentPackageId] = (candidates, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { targetProj });
                             }
                             else
                             {
-                                var higherVer = compVer > existing.Version ? compVer : existing.Version;
                                 existing.ProjectPaths.Add(targetProj);
-                                parentUpdates[parent.ParentPackageId] = (parent.ParentPackageId, higherVer, existing.ProjectPaths);
                             }
                         }
                         else
                         {
-                            allParentsHaveFix = false;
+                            allParentsHaveCandidates = false;
                             parentSkipReason = $"No newer version of direct parent '{parent.ParentPackageId}' was found to resolve '{effectiveGroup.PackageId}'.";
                             break;
                         }
                     }
-                    if (!allParentsHaveFix) break;
+                    if (!allParentsHaveCandidates) break;
                 }
 
-                if (allParentsHaveFix && parentUpdates.Count > 0)
+                if (allParentsHaveCandidates && parentCandidateMap.Count > 0)
                 {
-                    foreach (var update in parentUpdates.Values)
+                    var combinations = GetCandidateCombinations(parentCandidateMap);
+                    foreach (var combination in combinations)
                     {
-                        foreach (var projPath in update.ProjectPaths)
+                        foreach (var (pId, pVer) in combination)
                         {
-                            var cpm = dependencyGraph.DetectCpm(projPath);
-                            if (cpm.IsCpm && cpm.DirectoryPackagesPropsPath != null)
+                            var projPaths = parentCandidateMap[pId].ProjectPaths;
+                            foreach (var projPath in projPaths)
                             {
-                                if (!relevantXmlFiles.Contains(cpm.DirectoryPackagesPropsPath, StringComparer.OrdinalIgnoreCase))
+                                var cpm = dependencyGraph.DetectCpm(projPath);
+                                if (cpm.IsCpm && cpm.DirectoryPackagesPropsPath != null)
                                 {
-                                    relevantXmlFiles.Add(cpm.DirectoryPackagesPropsPath);
-                                    snapshotManager.Capture(new[] { cpm.DirectoryPackagesPropsPath });
+                                    if (!relevantXmlFiles.Contains(cpm.DirectoryPackagesPropsPath, StringComparer.OrdinalIgnoreCase))
+                                    {
+                                        relevantXmlFiles.Add(cpm.DirectoryPackagesPropsPath);
+                                        snapshotManager.Capture(new[] { cpm.DirectoryPackagesPropsPath });
+                                    }
+                                    xmlPatcher.UpdateOrAddPackageVersion(cpm.DirectoryPackagesPropsPath, pId, pVer.ToNormalizedString());
                                 }
-                                xmlPatcher.UpdateOrAddPackageVersion(cpm.DirectoryPackagesPropsPath, update.ParentId, update.Version.ToNormalizedString());
-                            }
-                            else
-                            {
-                                if (!relevantXmlFiles.Contains(projPath, StringComparer.OrdinalIgnoreCase))
+                                else
                                 {
-                                    relevantXmlFiles.Add(projPath);
-                                    snapshotManager.Capture(new[] { projPath });
+                                    if (!relevantXmlFiles.Contains(projPath, StringComparer.OrdinalIgnoreCase))
+                                    {
+                                        relevantXmlFiles.Add(projPath);
+                                        snapshotManager.Capture(new[] { projPath });
+                                    }
+                                    xmlPatcher.UpdateOrAddPackageReference(projPath, pId, pVer.ToNormalizedString());
                                 }
-                                xmlPatcher.UpdateOrAddPackageReference(projPath, update.ParentId, update.Version.ToNormalizedString());
                             }
                         }
-                    }
 
-                    var (valSuccess, valError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, cancellationToken);
-                    if (valSuccess)
-                    {
-                        primarySucceeded = true;
-                        var modified = snapshotManager.GetModifiedFiles(relevantXmlFiles);
-                        var updatedParentInfo = string.Join(", ", parentUpdates.Values.Select(p => $"{p.ParentId} -> {p.Version}"));
-                        results.Add(new PackageFixResult(
-                            effectiveGroup.PackageId,
-                            effectiveGroup.MaxCurrentVersion,
-                            safeVersion,
-                            effectiveGroup.HasDirect,
-                            FixStatus.Fixed,
-                            FixStrategy.ParentUpdate,
-                            effectiveGroup.AllAdvisories,
-                            affectedProjects,
-                            modified,
-                            FallbackReason: null,
-                            Attempt1FailureReason: null,
-                            Attempt2FailureReason: null,
-                            SkipReason: $"Транзитивная зависимость устранена обновлением родительского пакета: {updatedParentInfo}"));
-                    }
-                    else
-                    {
+                        var (valSuccess, valError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, cancellationToken);
+                        if (valSuccess)
+                        {
+                            primarySucceeded = true;
+                            var modified = snapshotManager.GetModifiedFiles(relevantXmlFiles);
+                            var updatedParentInfo = string.Join(", ", combination.Select(p => $"{p.Key} -> {p.Value}"));
+                            results.Add(new PackageFixResult(
+                                effectiveGroup.PackageId,
+                                effectiveGroup.MaxCurrentVersion,
+                                safeVersion,
+                                effectiveGroup.HasDirect,
+                                FixStatus.Fixed,
+                                FixStrategy.ParentUpdate,
+                                effectiveGroup.AllAdvisories,
+                                affectedProjects,
+                                modified,
+                                FallbackReason: null,
+                                Attempt1FailureReason: null,
+                                Attempt2FailureReason: null,
+                                SkipReason: $"Транзитивная зависимость устранена обновлением родительского пакета: {updatedParentInfo}"));
+                            break;
+                        }
+
+                        snapshotManager.Rollback(relevantXmlFiles);
                         primaryFailure = valError ?? "Parent package update did not resolve the vulnerability or failed validation.";
+
+                        if (options.Verbose)
+                        {
+                            var comboStr = string.Join(", ", combination.Select(p => $"{p.Key} {p.Value}"));
+                            Console.WriteLine($"[Parent Candidate] {comboStr} failed validation: {primaryFailure}. Trying next compatible version...");
+                        }
                     }
                 }
                 else
@@ -569,17 +581,18 @@ public sealed class FixOrchestrator(
         return files.ToList();
     }
 
-    private async Task<NuGetVersion?> FindParentCandidateVersionAsync(
+    private async Task<IReadOnlyList<NuGetVersion>> FindParentCandidateVersionsAsync(
         string parentPackageId,
         NuGetVersion currentParentVersion,
         string transitivePackageId,
         NuGetVersion safeTransitiveVersion,
         string projectFramework,
+        string workingDir,
         CliOptions options,
         IReadOnlyDictionary<string, NuGetVersion> outdatedMap,
         CancellationToken cancellationToken)
     {
-        // 1. Priority 1: check nuspec dependency tree directly for minimal compatible version
+        // 1. Priority 1: check nuspec dependency tree directly for minimal compatible version matching framework
         var (compVer, _) = await dependencyGraph.FindCompatibleParentUpdateAsync(
             parentPackageId,
             currentParentVersion,
@@ -591,37 +604,89 @@ public sealed class FixOrchestrator(
 
         if (compVer != null)
         {
-            return compVer;
+            return new[] { compVer };
         }
 
-        // 2. Priority 2: check dotnet list package --outdated (supports Azure DevOps Artifacts & private feeds via credential providers)
-        if (outdatedMap.TryGetValue(parentPackageId, out var outdatedVersion) && outdatedVersion > currentParentVersion)
-        {
-            if (options.AllowMajor || outdatedVersion.Major == currentParentVersion.Major)
-            {
-                return outdatedVersion;
-            }
-        }
+        // 2. Gather all candidate versions from search, packageClient, and outdatedMap
+        var allFound = new HashSet<NuGetVersion>();
 
-        // 3. Priority 3: check remote feed versions directly via packageClient
         try
         {
-            var allVersions = await resolver.PackageClient.GetPackageVersionsAsync(parentPackageId, cancellationToken);
-            var candidates = allVersions
-                .Where(v => !v.IsPrerelease && (options.AllowMajor || v.Major == currentParentVersion.Major) && v > currentParentVersion)
-                .OrderByDescending(v => v)
-                .ToList();
+            var searched = await _packageSearchResolver.SearchPackageVersionsAsync(
+                parentPackageId,
+                workingDir,
+                options.ConfigFile,
+                cancellationToken);
 
-            if (candidates.Count > 0)
+            foreach (var v in searched)
             {
-                return candidates[0];
+                allFound.Add(v);
             }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch
         {
         }
 
-        return null;
+        try
+        {
+            var feedVersions = await resolver.PackageClient.GetPackageVersionsAsync(parentPackageId, cancellationToken);
+            foreach (var v in feedVersions)
+            {
+                allFound.Add(v);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+        }
+
+        if (outdatedMap.TryGetValue(parentPackageId, out var outdatedVer))
+        {
+            allFound.Add(outdatedVer);
+        }
+
+        var candidates = allFound
+            .Where(v => !v.IsPrerelease && (options.AllowMajor || v.Major == currentParentVersion.Major) && v > currentParentVersion)
+            .OrderByDescending(v => v)
+            .ToList();
+
+        return candidates;
+    }
+
+    private static List<Dictionary<string, NuGetVersion>> GetCandidateCombinations(
+        Dictionary<string, (IReadOnlyList<NuGetVersion> Candidates, HashSet<string> ProjectPaths)> map)
+    {
+        var keys = map.Keys.ToList();
+        var result = new List<Dictionary<string, NuGetVersion>>();
+
+        void Build(int index, Dictionary<string, NuGetVersion> current)
+        {
+            if (result.Count >= 10) return;
+            if (index == keys.Count)
+            {
+                result.Add(new Dictionary<string, NuGetVersion>(current, StringComparer.OrdinalIgnoreCase));
+                return;
+            }
+
+            var key = keys[index];
+            var candidates = map[key].Candidates;
+            foreach (var cand in candidates)
+            {
+                current[key] = cand;
+                Build(index + 1, current);
+                if (result.Count >= 10) return;
+            }
+        }
+
+        Build(0, new Dictionary<string, NuGetVersion>(StringComparer.OrdinalIgnoreCase));
+        return result;
     }
 
     public Task<(bool Success, string? ErrorMessage)> ValidateFixAsync(

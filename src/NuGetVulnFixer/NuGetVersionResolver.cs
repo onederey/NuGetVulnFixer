@@ -162,7 +162,11 @@ public sealed class NuGetFeedClient : INuGetPackageClient
     }
 }
 
-public sealed class NuGetVersionResolver(INuGetPackageClient packageClient)
+public sealed class NuGetVersionResolver(
+    INuGetPackageClient packageClient,
+    IPackageSearchResolver? packageSearchResolver = null,
+    string? workingDir = null,
+    string? configFile = null)
 {
     public INuGetPackageClient PackageClient => packageClient;
 
@@ -175,7 +179,23 @@ public sealed class NuGetVersionResolver(INuGetPackageClient packageClient)
         var maxCurrentVersion = packageGroup.MaxCurrentVersion;
 
         var vulnRanges = await packageClient.GetVulnerabilityRangesAsync(packageId, cancellationToken);
-        var allVersions = await packageClient.GetPackageVersionsAsync(packageId, cancellationToken);
+        var allVersions = (await packageClient.GetPackageVersionsAsync(packageId, cancellationToken)).ToList();
+
+        if (allVersions.Count == 0 && packageSearchResolver != null && !string.IsNullOrEmpty(workingDir))
+        {
+            try
+            {
+                var searched = await packageSearchResolver.SearchPackageVersionsAsync(packageId, workingDir, configFile ?? "", cancellationToken);
+                allVersions.AddRange(searched);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+            }
+        }
 
         if (allVersions.Count == 0)
         {

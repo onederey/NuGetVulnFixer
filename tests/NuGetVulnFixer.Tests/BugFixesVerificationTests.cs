@@ -354,4 +354,214 @@ public class BugFixesVerificationTests
             if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void DotnetPackageSearchResolver_ParseJson_ExtractsVersionsCorrectly()
+    {
+        var json = @"{
+  ""version"": 2,
+  ""searchResult"": [
+    {
+      ""sourceName"": ""AzDevOpsFeed"",
+      ""packages"": [
+        { ""id"": ""Directum.Foundation.Microservices"", ""version"": ""2.1.0"" },
+        { ""id"": ""Directum.Foundation.Microservices"", ""version"": ""2.3.0"" },
+        { ""id"": ""Directum.Foundation.Microservices"", ""version"": ""2.4.1"" }
+      ]
+    }
+  ]
+}";
+        var versions = DotnetPackageSearchResolver.ParsePackageSearchJson(json, "Directum.Foundation.Microservices");
+        Assert.Equal(3, versions.Count);
+        Assert.Equal(NuGetVersion.Parse("2.1.0"), versions[0]);
+        Assert.Equal(NuGetVersion.Parse("2.3.0"), versions[1]);
+        Assert.Equal(NuGetVersion.Parse("2.4.1"), versions[2]);
+    }
+
+    [Fact]
+    public async Task DependencyGraph_WhenCandidateOnlySupportsHigherTfm_CandidateIsRejected()
+    {
+        var client = new TestNuGetPackageClient();
+        client.PackageVersions["ParentLib"] = new List<NuGetVersion>
+        {
+            NuGetVersion.Parse("2.1.0"),
+            NuGetVersion.Parse("2.4.1")
+        };
+        // Candidate 2.4.1 only supports net10.0!
+        client.DependencyGroups[( "ParentLib", NuGetVersion.Parse("2.4.1") )] = new List<PackageDependencyGroup>
+        {
+            new PackageDependencyGroup(
+                NuGet.Frameworks.NuGetFramework.ParseFolder("net10.0"),
+                new[] { new PackageDependency("TransitiveLib", VersionRange.Parse("[1.0.5, )")) })
+        };
+
+        var depGraph = new DependencyGraph(client);
+        // Project is net8.0
+        var (cand, reason) = await depGraph.FindCompatibleParentUpdateAsync(
+            "ParentLib",
+            NuGetVersion.Parse("2.1.0"),
+            "TransitiveLib",
+            NuGetVersion.Parse("1.0.5"),
+            "net8.0");
+
+        Assert.Null(cand);
+        Assert.NotNull(reason);
+    }
+
+    [Fact]
+    public async Task FixOrchestrator_WhenLatestParentFailsWithNU1202_BacktracksToCompatibleVersion()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "NU1202Test_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        var objDir = Path.Combine(tempDir, "obj");
+        Directory.CreateDirectory(objDir);
+
+        try
+        {
+            var slnPath = Path.Combine(tempDir, "PushNotificationProxy.sln");
+            File.WriteAllText(slnPath, "");
+
+            var projPath = Path.Combine(tempDir, "Service.csproj");
+            File.WriteAllText(projPath, "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"Directum.Foundation.Microservices\" Version=\"2.1.0\" /></ItemGroup></Project>");
+
+            var assetsJson = @"{
+  ""version"": 3,
+  ""targets"": {
+    ""net8.0"": {
+      ""Directum.Foundation.Microservices/2.1.0"": {
+        ""type"": ""package"",
+        ""dependencies"": {
+          ""VulnTransitive"": ""1.0.0""
+        }
+      },
+      ""VulnTransitive/1.0.0"": {
+        ""type"": ""package""
+      }
+    }
+  },
+  ""libraries"": {
+    ""Directum.Foundation.Microservices/2.1.0"": { ""type"": ""package"" },
+    ""VulnTransitive/1.0.0"": { ""type"": ""package"" }
+  },
+  ""project"": {
+    ""version"": ""1.0.0"",
+    ""restore"": {
+      ""projectUniqueName"": """ + projPath.Replace('\\', '/') + @""",
+      ""projectName"": ""Service"",
+      ""projectPath"": """ + projPath.Replace('\\', '/') + @"""
+    },
+    ""frameworks"": {
+      ""net8.0"": {
+        ""dependencies"": {
+          ""Directum.Foundation.Microservices"": {
+            ""target"": ""Package"",
+            ""version"": ""[2.1.0, )""
+          }
+        }
+      }
+    }
+  }
+}";
+            File.WriteAllText(Path.Combine(objDir, "project.assets.json"), assetsJson);
+
+            var runner = new TestDotnetRunner();
+            // Preflight restore & build
+            runner.EnqueueSuccess();
+            runner.EnqueueSuccess();
+
+            // Candidate 1 (2.4.1): restore fails with NU1202!
+            runner.EnqueueFailure("error NU1202: Пакет Directum.Foundation.Microservices 2.4.1 несовместим с net8.0 (.NETCoreApp,Version=v8.0). Пакет Directum.Foundation.Microservices 2.4.1 поддерживает: net10.0");
+
+            // Candidate 2 (2.3.0): restore & build succeed!
+            runner.EnqueueSuccess(); // restore
+            runner.EnqueueSuccess(); // build
+
+            var pkgClient = new TestNuGetPackageClient();
+            pkgClient.PackageVersions["VulnTransitive"] = new List<NuGetVersion>
+            {
+                NuGetVersion.Parse("1.0.0"),
+                NuGetVersion.Parse("1.0.5")
+            };
+
+            var scannerRunner = new TestDotnetRunner();
+            var initialJson = @"
+            {
+                ""projects"": [
+                    {
+                        ""path"": """ + projPath.Replace('\\', '/') + @""",
+                        ""frameworks"": [
+                            {
+                                ""framework"": ""net8.0"",
+                                ""transitivePackages"": [
+                                    {
+                                        ""id"": ""VulnTransitive"",
+                                        ""resolvedVersion"": ""1.0.0"",
+                                        ""vulnerabilities"": [
+                                            {
+                                                ""severity"": ""High"",
+                                                ""advisoryurl"": ""https://github.com/advisories/GHSA-123""
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            }";
+            scannerRunner.Enqueue(_ => new ProcessResult(0, initialJson, ""));
+            // Post-fix scan: resolved by 2.3.0!
+            scannerRunner.Enqueue(_ => new ProcessResult(0, "{\"projects\":[]}", ""));
+
+            var searchResolver = new TestPackageSearchResolver();
+            searchResolver.Versions["Directum.Foundation.Microservices"] = new List<NuGetVersion>
+            {
+                NuGetVersion.Parse("2.1.0"),
+                NuGetVersion.Parse("2.3.0"),
+                NuGetVersion.Parse("2.4.1")
+            };
+
+            var scanner = new VulnerabilityScanner(scannerRunner);
+            var resolver = new NuGetVersionResolver(pkgClient);
+            var depGraph = new DependencyGraph(pkgClient);
+            var xmlPatcher = new XmlProjectPatcher();
+
+            var orchestrator = new FixOrchestrator(runner, scanner, resolver, depGraph, xmlPatcher, new TestOutdatedPackageResolver(), searchResolver);
+            var options = new CliOptions(slnPath, DryRun: false, SkipTests: true);
+
+            var summary = await orchestrator.RunAsync(options);
+
+            Assert.Single(summary.Results);
+            var res = summary.Results[0];
+            Assert.Equal(FixStrategy.ParentUpdate, res.Strategy);
+            Assert.Equal(FixStatus.Fixed, res.Status);
+
+            // Assert that Service.csproj was updated to 2.3.0 (compatible with net8.0), NOT 2.4.1!
+            var updatedCsproj = File.ReadAllText(projPath);
+            Assert.Contains("Include=\"Directum.Foundation.Microservices\" Version=\"2.3.0\"", updatedCsproj);
+            Assert.DoesNotContain("2.4.1", updatedCsproj);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+}
+
+public class TestPackageSearchResolver : IPackageSearchResolver
+{
+    public Dictionary<string, List<NuGetVersion>> Versions { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public Task<IReadOnlyList<NuGetVersion>> SearchPackageVersionsAsync(
+        string packageId,
+        string workingDirectory,
+        string configFile = "",
+        CancellationToken cancellationToken = default)
+    {
+        if (Versions.TryGetValue(packageId, out var list))
+        {
+            return Task.FromResult<IReadOnlyList<NuGetVersion>>(list);
+        }
+        return Task.FromResult<IReadOnlyList<NuGetVersion>>(Array.Empty<NuGetVersion>());
+    }
 }
