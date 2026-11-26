@@ -98,6 +98,8 @@ public class DynamicParentUpdateTests
             File.WriteAllText(Path.Combine(objDir, "project.assets.json"), assetsJson);
 
             var runner = new TestDotnetRunner();
+            // 0. Preflight clean
+            runner.EnqueueSuccess();
             // 1. Preflight restore
             runner.EnqueueSuccess();
             // 2. Preflight build

@@ -131,7 +131,8 @@ public class BugFixesVerificationTests
             File.WriteAllText(projPath, originalProjContent);
 
             var runner = new TestDotnetRunner();
-            // Preflight restore and build
+            // Preflight clean, restore and build
+            runner.EnqueueSuccess();
             runner.EnqueueSuccess();
             runner.EnqueueSuccess();
 
@@ -253,7 +254,8 @@ public class BugFixesVerificationTests
             File.WriteAllText(Path.Combine(objDir, "project.assets.json"), assetsJson);
 
             var runner = new TestDotnetRunner();
-            // Preflight restore & build
+            // Preflight clean, restore & build
+            runner.EnqueueSuccess();
             runner.EnqueueSuccess();
             runner.EnqueueSuccess();
             // Validation restore & build
@@ -465,7 +467,8 @@ public class BugFixesVerificationTests
             File.WriteAllText(Path.Combine(objDir, "project.assets.json"), assetsJson);
 
             var runner = new TestDotnetRunner();
-            // Preflight restore & build
+            // Preflight clean, restore & build
+            runner.EnqueueSuccess();
             runner.EnqueueSuccess();
             runner.EnqueueSuccess();
 

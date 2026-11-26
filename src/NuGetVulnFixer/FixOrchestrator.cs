@@ -84,8 +84,18 @@ public sealed class FixOrchestrator(
             }
         }
 
+        // Preflight Check: clean
+        logger.Debug("Preflight", "Starting baseline preflight checks (clean, restore, build, test)...");
+        logger.Debug("Preflight", $"Running baseline 'dotnet clean' on '{effectiveSlnPath}'...");
+        var cleanPreflight = await runner.RunAsync(workingDir, $"clean \"{effectiveSlnPath}\"", cancellationToken);
+        if (!cleanPreflight.Success)
+        {
+            logger.Debug("Preflight", "Baseline 'dotnet clean' failed.");
+            throw new InvalidOperationException($"Initial 'dotnet clean' failed before any changes:{Environment.NewLine}{FormatError(cleanPreflight)}");
+        }
+        logger.Debug("Preflight", "Baseline 'dotnet clean' succeeded.");
+
         // Preflight Check: restore
-        logger.Debug("Preflight", "Starting baseline preflight checks (restore, build, test)...");
         var configArg = !string.IsNullOrWhiteSpace(options.ConfigFile) ? $" --configfile \"{options.ConfigFile}\"" : "";
         logger.Debug("Preflight", $"Running baseline 'dotnet restore' on '{effectiveSlnPath}'...");
         var restorePreflight = await runner.RunAsync(workingDir, $"restore \"{effectiveSlnPath}\"{configArg}", cancellationToken);

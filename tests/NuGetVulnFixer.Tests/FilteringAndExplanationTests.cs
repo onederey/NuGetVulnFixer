@@ -20,7 +20,8 @@ public class FilteringAndExplanationTests
             File.WriteAllText(projPath, "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"PkgLow\" Version=\"1.0.0\" /></ItemGroup></Project>");
 
             var runner = new TestDotnetRunner();
-            // Preflight restore & build
+            // Preflight clean, restore & build
+            runner.EnqueueSuccess();
             runner.EnqueueSuccess();
             runner.EnqueueSuccess();
 
@@ -97,6 +98,8 @@ public class FilteringAndExplanationTests
             File.WriteAllText(testProjPath, "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><IsTestProject>true</IsTestProject></PropertyGroup><ItemGroup><PackageReference Include=\"TestPkg\" Version=\"1.0.0\" /></ItemGroup></Project>");
 
             var runner = new TestDotnetRunner();
+            // Preflight clean, restore & build
+            runner.EnqueueSuccess();
             runner.EnqueueSuccess();
             runner.EnqueueSuccess();
 

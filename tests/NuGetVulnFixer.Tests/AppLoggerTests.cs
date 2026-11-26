@@ -52,7 +52,8 @@ public class AppLoggerTests
             File.WriteAllText(slnPath, "");
 
             var runner = new TestDotnetRunner();
-            // Preflight restore, build
+            // Preflight clean, restore, build
+            runner.EnqueueSuccess();
             runner.EnqueueSuccess();
             runner.EnqueueSuccess();
 

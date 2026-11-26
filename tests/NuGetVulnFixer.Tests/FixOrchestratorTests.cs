@@ -6,6 +6,7 @@ namespace NuGetVulnFixer.Tests;
 public class TestDotnetRunner : IDotnetRunner
 {
     private readonly Queue<Func<string, ProcessResult>> _responses = new();
+    public List<string> ExecutedCommands { get; } = new();
 
     public void Enqueue(Func<string, ProcessResult> handler) => _responses.Enqueue(handler);
 
@@ -15,6 +16,7 @@ public class TestDotnetRunner : IDotnetRunner
 
     public Task<ProcessResult> RunAsync(string workingDirectory, string arguments, CancellationToken cancellationToken = default)
     {
+        ExecutedCommands.Add(arguments);
         if (_responses.Count > 0)
         {
             var handler = _responses.Dequeue();
@@ -101,6 +103,8 @@ public class FixOrchestratorTests
             File.WriteAllText(Path.Combine(objDir, "project.assets.json"), assetsJson);
 
             var runner = new TestDotnetRunner();
+            // 0. Preflight clean
+            runner.EnqueueSuccess();
             // 1. Preflight restore
             runner.EnqueueSuccess();
             // 2. Preflight build
@@ -221,7 +225,8 @@ public class FixOrchestratorTests
             File.WriteAllText(projPath, originalProjContent);
 
             var runner = new TestDotnetRunner();
-            // Preflight restore, build, and test
+            // Preflight clean, restore, build, and test
+            runner.EnqueueSuccess();
             runner.EnqueueSuccess();
             runner.EnqueueSuccess();
             runner.EnqueueSuccess();
@@ -356,7 +361,8 @@ public class FixOrchestratorTests
             File.WriteAllText(Path.Combine(objDir, "project.assets.json"), CreateAssets(proj1Path));
 
             var runner = new TestDotnetRunner();
-            // Preflight restore, build, test
+            // Preflight clean, restore, build, test
+            runner.EnqueueSuccess();
             runner.EnqueueSuccess();
             runner.EnqueueSuccess();
             runner.EnqueueSuccess();
@@ -446,11 +452,12 @@ public class FixOrchestratorTests
             var runner = new TestDotnetRunner();
             runner.Enqueue(args =>
             {
-                // Capture the sln argument passed to dotnet restore
+                // Capture the sln argument passed to dotnet clean
                 var parts = args.Split('"', StringSplitOptions.RemoveEmptyEntries);
                 if (parts.Length > 1) slnPathSeenByRunner = parts[1];
                 return new ProcessResult(0, "OK", "");
             });
+            runner.EnqueueSuccess(); // restore
             runner.EnqueueSuccess(); // build
             runner.EnqueueSuccess(); // test
 
@@ -490,6 +497,81 @@ public class FixOrchestratorTests
 
             // 3. Verify original .sln file on disk was NOT touched or modified
             Assert.Equal(originalSlnContent, File.ReadAllText(slnPath));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task PreflightClean_ExecutesBeforeRestore_AtStartOfOrchestration()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "FixOrchCleanTest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var slnPath = Path.Combine(tempDir, "Test.sln");
+            File.WriteAllText(slnPath, "");
+
+            var runner = new TestDotnetRunner();
+            runner.EnqueueSuccess(); // clean
+            runner.EnqueueSuccess(); // restore
+            runner.EnqueueSuccess(); // build
+
+            var scannerRunner = new TestDotnetRunner();
+            scannerRunner.Enqueue(_ => new ProcessResult(0, "{\"projects\":[]}", ""));
+
+            var scanner = new VulnerabilityScanner(scannerRunner);
+            var feedClient = new TestNuGetPackageClient();
+            var resolver = new NuGetVersionResolver(feedClient);
+            var depGraph = new DependencyGraph(feedClient);
+            var xmlPatcher = new XmlProjectPatcher();
+
+            var orchestrator = new FixOrchestrator(runner, scanner, resolver, depGraph, xmlPatcher);
+            var options = new CliOptions(slnPath, DryRun: true, SkipTests: true);
+
+            var summary = await orchestrator.RunAsync(options);
+
+            Assert.Empty(summary.Results);
+            Assert.True(runner.ExecutedCommands.Count >= 2);
+            Assert.StartsWith("clean ", runner.ExecutedCommands[0]);
+            Assert.StartsWith("restore ", runner.ExecutedCommands[1]);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task PreflightCleanFails_ThrowsInvalidOperationException()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "FixOrchCleanFailTest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var slnPath = Path.Combine(tempDir, "Test.sln");
+            File.WriteAllText(slnPath, "");
+
+            var runner = new TestDotnetRunner();
+            runner.EnqueueFailure("MSB1009: Project file does not exist."); // clean fails
+
+            var scannerRunner = new TestDotnetRunner();
+            var scanner = new VulnerabilityScanner(scannerRunner);
+            var feedClient = new TestNuGetPackageClient();
+            var resolver = new NuGetVersionResolver(feedClient);
+            var depGraph = new DependencyGraph(feedClient);
+            var xmlPatcher = new XmlProjectPatcher();
+
+            var orchestrator = new FixOrchestrator(runner, scanner, resolver, depGraph, xmlPatcher);
+            var options = new CliOptions(slnPath, DryRun: false, SkipTests: false);
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => orchestrator.RunAsync(options));
+            Assert.Contains("Initial 'dotnet clean' failed before any changes", ex.Message);
+            Assert.Contains("MSB1009", ex.Message);
         }
         finally
         {
