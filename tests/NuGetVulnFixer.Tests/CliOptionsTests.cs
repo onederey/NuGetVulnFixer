@@ -25,6 +25,7 @@ public class CliOptionsTests
             Assert.Null(opts.FixLevels);
             Assert.False(opts.SkipTestProjects);
             Assert.False(opts.SkipTestSolutions);
+            Assert.Equal("Release", opts.Configuration);
         }
         finally
         {
@@ -193,6 +194,30 @@ public class CliOptionsTests
         finally
         {
             if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public void Parse_ConfigurationOptions_ParsedAndNormalizedCorrectly()
+    {
+        var tempSln = Path.GetTempFileName();
+        var realSln = Path.ChangeExtension(tempSln, ".sln");
+        File.Move(tempSln, realSln);
+
+        try
+        {
+            Assert.Equal("Release", CliOptions.Parse(new[] { realSln }).Configuration);
+            Assert.Equal("Debug", CliOptions.Parse(new[] { realSln, "-c", "debug" }).Configuration);
+            Assert.Equal("Release", CliOptions.Parse(new[] { realSln, "--configuration", "release" }).Configuration);
+            Assert.Equal("Debug", CliOptions.Parse(new[] { realSln, "--configuration=Debug" }).Configuration);
+            Assert.Equal("Staging", CliOptions.Parse(new[] { realSln, "-c=Staging" }).Configuration);
+
+            Assert.Throws<ArgumentException>(() => CliOptions.Parse(new[] { realSln, "-c" }));
+            Assert.Throws<ArgumentException>(() => CliOptions.Parse(new[] { realSln, "--configuration=" }));
+        }
+        finally
+        {
+            if (File.Exists(realSln)) File.Delete(realSln);
         }
     }
 }

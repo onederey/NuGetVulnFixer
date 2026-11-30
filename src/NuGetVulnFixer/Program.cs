@@ -37,7 +37,7 @@ public static class Program
             var logger = new ConsoleAppLogger(options.Verbose);
             logger.Debug("Init", "NuGetVulnFixer starting...");
             logger.Debug("Init", $"Target solution: '{options.SlnPath}'");
-            logger.Debug("Init", $"Options: DryRun={options.DryRun}, SkipTests={options.SkipTests}, SkipTestProjects={options.SkipTestProjects}, SkipTestSolutions={options.SkipTestSolutions}, AllowMajor={options.AllowMajor}");
+            logger.Debug("Init", $"Options: DryRun={options.DryRun}, SkipTests={options.SkipTests}, SkipTestProjects={options.SkipTestProjects}, SkipTestSolutions={options.SkipTestSolutions}, AllowMajor={options.AllowMajor}, Configuration={options.Configuration}");
             logger.Debug("Init", $"FixLevels: {(options.FixLevels != null && options.FixLevels.Count > 0 ? string.Join(", ", options.FixLevels.Select(l => l.ToCanonicalName())) : "All")}");
             logger.Debug("Init", $"ConfigFile: {(string.IsNullOrEmpty(options.ConfigFile) ? "(default)" : options.ConfigFile)}");
             logger.Debug("Init", $"ReportPath: '{options.ReportPath}'");
@@ -97,19 +97,20 @@ public static class Program
 
     private static void PrintUsage()
     {
-        Console.WriteLine("Usage: nuget-vuln-fixer <path-to-sln> [--dry-run] [--skip-tests] [--skip-test-projects] [--skip-test-solutions] [--fix-levels <levels...>] [--config-file <path>] [--allow-major] [--report <path>] [--verbose]");
+        Console.WriteLine("Usage: nuget-vuln-fixer <path-to-sln> [--dry-run] [--skip-tests] [--skip-test-projects] [--skip-test-solutions] [--fix-levels <levels...>] [--config-file <path>] [-c|--configuration <config>] [--allow-major] [--report <path>] [--verbose]");
         Console.WriteLine();
         Console.WriteLine("Arguments:");
-        Console.WriteLine("  <path-to-sln>            Path to .sln file or directory containing exactly one .sln file.");
-        Console.WriteLine("  --dry-run                Compute change plan and generate report without modifying files.");
-        Console.WriteLine("  --skip-tests             Run only restore and build checks, skipping dotnet test.");
-        Console.WriteLine("  --skip-test-projects     Skip applying fixes to test projects (.csproj).");
-        Console.WriteLine("  --skip-test-solutions    Skip processing if solution contains test projects.");
-        Console.WriteLine("  --fix-levels <levels...> Only fix specified vulnerability levels (e.g. Critical High Moderate/Medium Low).");
-        Console.WriteLine("  --config-file <path>     Path to custom nuget.config file to use for package sources.");
-        Console.WriteLine("  --allow-major            Allow updating across major version boundaries.");
-        Console.WriteLine("  --report <path>          Path for saving the Markdown report (default: ./vuln-fix-report.md).");
-        Console.WriteLine("  --verbose                Print detailed output of dotnet commands and loaded package feeds.");
+        Console.WriteLine("  <path-to-sln>                 Path to .sln file or directory containing exactly one .sln file.");
+        Console.WriteLine("  --dry-run                     Compute change plan and generate report without modifying files.");
+        Console.WriteLine("  --skip-tests                  Run only restore and build checks, skipping dotnet test.");
+        Console.WriteLine("  --skip-test-projects          Skip applying fixes to test projects (.csproj).");
+        Console.WriteLine("  --skip-test-solutions         Skip processing if solution contains test projects.");
+        Console.WriteLine("  --fix-levels <levels...>      Only fix specified vulnerability levels (e.g. Critical High Moderate/Medium Low).");
+        Console.WriteLine("  --config-file <path>          Path to custom nuget.config file to use for package sources.");
+        Console.WriteLine("  -c, --configuration <config>  Build/test configuration for target solution (default: Release).");
+        Console.WriteLine("  --allow-major                 Allow updating across major version boundaries.");
+        Console.WriteLine("  --report <path>               Path for saving the Markdown report (default: ./vuln-fix-report.md).");
+        Console.WriteLine("  --verbose                     Print detailed output of dotnet commands and loaded package feeds.");
     }
 
     private static void PrintSummaryTable(OrchestrationSummary summary)

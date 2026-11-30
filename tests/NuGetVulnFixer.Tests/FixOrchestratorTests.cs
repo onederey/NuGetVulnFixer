@@ -535,9 +535,10 @@ public class FixOrchestratorTests
             var summary = await orchestrator.RunAsync(options);
 
             Assert.Empty(summary.Results);
-            Assert.True(runner.ExecutedCommands.Count >= 2);
+            Assert.True(runner.ExecutedCommands.Count >= 3);
             Assert.StartsWith("clean ", runner.ExecutedCommands[0]);
             Assert.StartsWith("restore ", runner.ExecutedCommands[1]);
+            Assert.StartsWith("build --no-restore \"", runner.ExecutedCommands[2]);
         }
         finally
         {
@@ -546,7 +547,49 @@ public class FixOrchestratorTests
     }
 
     [Fact]
-    public async Task PreflightCleanFails_ThrowsInvalidOperationException()
+    public async Task PreflightCleanFails_ContinuesToRestoreAndUsesNonIncrementalBuild()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "FixOrchCleanFallbackTest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var slnPath = Path.Combine(tempDir, "Test.sln");
+            File.WriteAllText(slnPath, "");
+
+            var runner = new TestDotnetRunner();
+            runner.EnqueueFailure("NETSDK1004: Assets file not found. Run a NuGet package restore."); // clean fails
+            runner.EnqueueSuccess(); // restore succeeds
+            runner.EnqueueSuccess(); // build --no-restore --no-incremental succeeds
+
+            var scannerRunner = new TestDotnetRunner();
+            scannerRunner.Enqueue(_ => new ProcessResult(0, "{\"projects\":[]}", ""));
+
+            var scanner = new VulnerabilityScanner(scannerRunner);
+            var feedClient = new TestNuGetPackageClient();
+            var resolver = new NuGetVersionResolver(feedClient);
+            var depGraph = new DependencyGraph(feedClient);
+            var xmlPatcher = new XmlProjectPatcher();
+
+            var orchestrator = new FixOrchestrator(runner, scanner, resolver, depGraph, xmlPatcher);
+            var options = new CliOptions(slnPath, DryRun: true, SkipTests: true);
+
+            var summary = await orchestrator.RunAsync(options);
+
+            Assert.Empty(summary.Results);
+            Assert.Equal(3, runner.ExecutedCommands.Count);
+            Assert.StartsWith("clean ", runner.ExecutedCommands[0]);
+            Assert.StartsWith("restore ", runner.ExecutedCommands[1]);
+            Assert.StartsWith("build --no-restore --no-incremental \"", runner.ExecutedCommands[2]);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task PreflightCleanAndRestoreFail_ThrowsInvalidOperationException()
     {
         var tempDir = Path.Combine(Path.GetTempPath(), "FixOrchCleanFailTest_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempDir);
@@ -558,6 +601,7 @@ public class FixOrchestratorTests
 
             var runner = new TestDotnetRunner();
             runner.EnqueueFailure("MSB1009: Project file does not exist."); // clean fails
+            runner.EnqueueFailure("MSB1009: Project file does not exist."); // restore fails
 
             var scannerRunner = new TestDotnetRunner();
             var scanner = new VulnerabilityScanner(scannerRunner);
@@ -570,8 +614,89 @@ public class FixOrchestratorTests
             var options = new CliOptions(slnPath, DryRun: false, SkipTests: false);
 
             var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => orchestrator.RunAsync(options));
-            Assert.Contains("Initial 'dotnet clean' failed before any changes", ex.Message);
+            Assert.Contains("Initial 'dotnet restore' failed before any changes", ex.Message);
             Assert.Contains("MSB1009", ex.Message);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ConfigurationOption_DefaultsToRelease_AndPassesSpecifiedConfigurationToCleanBuildAndTest()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "FixOrchConfigTest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var slnPath = Path.Combine(tempDir, "Test.sln");
+            File.WriteAllText(slnPath, "");
+            var projPath = Path.Combine(tempDir, "App.csproj");
+            File.WriteAllText(projPath, "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"PkgA\" Version=\"1.0.0\" /></ItemGroup></Project>");
+
+            var runnerDefault = new TestDotnetRunner();
+            runnerDefault.EnqueueSuccess(); // 0: preflight clean
+            runnerDefault.EnqueueSuccess(); // 1: preflight restore
+            runnerDefault.EnqueueSuccess(); // 2: preflight build
+            runnerDefault.EnqueueSuccess(); // 3: preflight test
+            runnerDefault.EnqueueSuccess(); // 4: outdated package list
+            runnerDefault.EnqueueSuccess(); // 5: validate restore
+            runnerDefault.EnqueueSuccess(); // 6: validate build
+            runnerDefault.EnqueueSuccess(); // 7: validate test
+
+            var pkgClient = new TestNuGetPackageClient();
+            pkgClient.PackageVersions["PkgA"] = new List<NuGetVersion> { NuGetVersion.Parse("1.0.0"), NuGetVersion.Parse("1.0.5") };
+
+            var scanJson = @"{ ""projects"": [ { ""path"": """ + projPath.Replace('\\', '/') + @""", ""frameworks"": [ { ""framework"": ""net8.0"", ""topLevelPackages"": [ { ""id"": ""PkgA"", ""resolvedVersion"": ""1.0.0"" } ] } ] } ] }";
+            var scannerRunnerDefault = new TestDotnetRunner();
+            scannerRunnerDefault.Enqueue(_ => new ProcessResult(0, scanJson, ""));
+            scannerRunnerDefault.Enqueue(_ => new ProcessResult(0, "{\"projects\":[]}", ""));
+
+            var orchestratorDefault = new FixOrchestrator(
+                runnerDefault,
+                new VulnerabilityScanner(scannerRunnerDefault),
+                new NuGetVersionResolver(pkgClient),
+                new DependencyGraph(pkgClient),
+                new XmlProjectPatcher());
+
+            var defaultSummary = await orchestratorDefault.RunAsync(new CliOptions(slnPath, DryRun: false, SkipTests: false));
+            Assert.Single(defaultSummary.Results);
+            Assert.Equal(FixStatus.Fixed, defaultSummary.Results[0].Status);
+
+            Assert.Equal(8, runnerDefault.ExecutedCommands.Count);
+            Assert.EndsWith(" -c Release", runnerDefault.ExecutedCommands[0]); // preflight clean
+            Assert.DoesNotContain("-c ", runnerDefault.ExecutedCommands[1]);   // preflight restore
+            Assert.EndsWith(" -c Release", runnerDefault.ExecutedCommands[2]); // preflight build
+            Assert.EndsWith(" -c Release", runnerDefault.ExecutedCommands[3]); // preflight test
+            Assert.StartsWith("list ", runnerDefault.ExecutedCommands[4]);     // outdated list
+            Assert.DoesNotContain("-c ", runnerDefault.ExecutedCommands[5]);   // validate restore
+            Assert.EndsWith(" -c Release", runnerDefault.ExecutedCommands[6]); // validate build
+            Assert.EndsWith(" -c Release", runnerDefault.ExecutedCommands[7]); // validate test
+
+            // Verify explicit Debug configuration override
+            File.WriteAllText(projPath, "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"PkgA\" Version=\"1.0.0\" /></ItemGroup></Project>");
+            var runnerDebug = new TestDotnetRunner();
+            runnerDebug.EnqueueSuccess(); // clean
+            runnerDebug.EnqueueSuccess(); // restore
+            runnerDebug.EnqueueSuccess(); // build
+            runnerDebug.EnqueueSuccess(); // test
+
+            var scannerRunnerDebug = new TestDotnetRunner();
+            scannerRunnerDebug.Enqueue(_ => new ProcessResult(0, "{\"projects\":[]}", ""));
+
+            var orchestratorDebug = new FixOrchestrator(
+                runnerDebug,
+                new VulnerabilityScanner(scannerRunnerDebug),
+                new NuGetVersionResolver(pkgClient),
+                new DependencyGraph(pkgClient),
+                new XmlProjectPatcher());
+
+            await orchestratorDebug.RunAsync(new CliOptions(slnPath, DryRun: false, SkipTests: false, Configuration: "Debug"));
+            Assert.EndsWith(" -c Debug", runnerDebug.ExecutedCommands[0]); // clean
+            Assert.EndsWith(" -c Debug", runnerDebug.ExecutedCommands[2]); // build
+            Assert.EndsWith(" -c Debug", runnerDebug.ExecutedCommands[3]); // test
         }
         finally
         {

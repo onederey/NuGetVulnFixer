@@ -10,13 +10,14 @@ public sealed record CliOptions(
     IReadOnlySet<VulnerabilitySeverity>? FixLevels = null,
     bool SkipTestProjects = false,
     bool SkipTestSolutions = false,
-    string ConfigFile = "")
+    string ConfigFile = "",
+    string Configuration = "Release")
 {
     public static CliOptions Parse(string[] args)
     {
         if (args.Length == 0)
         {
-            throw new ArgumentException("No arguments provided. Usage: nuget-vuln-fixer <path-to-sln> [--dry-run] [--skip-tests] [--skip-test-projects] [--skip-test-solutions] [--fix-levels <levels...>] [--config-file <path>] [--allow-major] [--report <path>] [--verbose]");
+            throw new ArgumentException("No arguments provided. Usage: nuget-vuln-fixer <path-to-sln> [--dry-run] [--skip-tests] [--skip-test-projects] [--skip-test-solutions] [--fix-levels <levels...>] [--config-file <path>] [-c|--configuration <config>] [--allow-major] [--report <path>] [--verbose]");
         }
 
         string? slnArg = null;
@@ -29,6 +30,7 @@ public sealed record CliOptions(
         bool skipTestProjects = false;
         bool skipTestSolutions = false;
         string? configFile = null;
+        string configuration = "Release";
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -98,6 +100,23 @@ public sealed record CliOptions(
             else if (arg.StartsWith("--nuget-config=", StringComparison.OrdinalIgnoreCase))
             {
                 configFile = arg["--nuget-config=".Length..];
+            }
+            else if (arg.Equals("--configuration", StringComparison.OrdinalIgnoreCase) ||
+                     arg.Equals("-c", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 >= args.Length || args[i + 1].StartsWith('-'))
+                {
+                    throw new ArgumentException($"Option '{arg}' requires a configuration argument (e.g. Release or Debug).");
+                }
+                configuration = NormalizeConfiguration(args[++i], arg);
+            }
+            else if (arg.StartsWith("--configuration=", StringComparison.OrdinalIgnoreCase))
+            {
+                configuration = NormalizeConfiguration(arg["--configuration=".Length..], "--configuration");
+            }
+            else if (arg.StartsWith("-c=", StringComparison.OrdinalIgnoreCase))
+            {
+                configuration = NormalizeConfiguration(arg["-c=".Length..], "-c");
             }
             else if (arg.Equals("--fix-levels", StringComparison.OrdinalIgnoreCase))
             {
@@ -210,7 +229,31 @@ public sealed record CliOptions(
             fixLevels,
             skipTestProjects,
             skipTestSolutions,
-            resolvedConfigFile);
+            resolvedConfigFile,
+            configuration);
+    }
+
+    private static string NormalizeConfiguration(string value, string optionName)
+    {
+        var trimmed = value.Trim();
+        if (string.IsNullOrWhiteSpace(trimmed) ||
+            trimmed.Contains('"') ||
+            trimmed.IndexOfAny(new[] { '\r', '\n' }) >= 0)
+        {
+            throw new ArgumentException($"Option '{optionName}' requires a valid non-empty configuration value.");
+        }
+
+        if (trimmed.Equals("Release", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Release";
+        }
+
+        if (trimmed.Equals("Debug", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Debug";
+        }
+
+        return trimmed;
     }
 
     private static bool IsSeverityToken(string token)

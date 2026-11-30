@@ -84,16 +84,19 @@ public sealed class FixOrchestrator(
             }
         }
 
-        // Preflight Check: clean
-        logger.Debug("Preflight", "Starting baseline preflight checks (clean, restore, build, test)...");
-        logger.Debug("Preflight", $"Running baseline 'dotnet clean' on '{effectiveSlnPath}'...");
-        var cleanPreflight = await runner.RunAsync(workingDir, $"clean \"{effectiveSlnPath}\"", cancellationToken);
-        if (!cleanPreflight.Success)
+        // Preflight Check: clean (best-effort; may fail before initial restore)
+        var configurationArg = FormatConfigurationArg(options.Configuration);
+        logger.Debug("Preflight", $"Starting baseline preflight checks (clean, restore, build, test; configuration: {options.Configuration})...");
+        logger.Debug("Preflight", $"Running baseline 'dotnet clean{configurationArg}' on '{effectiveSlnPath}'...");
+        var cleanPreflight = await runner.RunAsync(workingDir, $"clean \"{effectiveSlnPath}\"{configurationArg}", cancellationToken);
+        if (cleanPreflight.Success)
         {
-            logger.Debug("Preflight", "Baseline 'dotnet clean' failed.");
-            throw new InvalidOperationException($"Initial 'dotnet clean' failed before any changes:{Environment.NewLine}{FormatError(cleanPreflight)}");
+            logger.Debug("Preflight", "Baseline 'dotnet clean' succeeded.");
         }
-        logger.Debug("Preflight", "Baseline 'dotnet clean' succeeded.");
+        else
+        {
+            logger.Debug("Preflight", $"Baseline 'dotnet clean' failed (continuing with restore and non-incremental build): {FormatError(cleanPreflight)}");
+        }
 
         // Preflight Check: restore
         var configArg = !string.IsNullOrWhiteSpace(options.ConfigFile) ? $" --configfile \"{options.ConfigFile}\"" : "";
@@ -107,20 +110,23 @@ public sealed class FixOrchestrator(
         logger.Debug("Preflight", "Baseline 'dotnet restore' succeeded.");
 
         // Preflight Check: build
-        logger.Debug("Preflight", $"Running baseline 'dotnet build --no-restore' on '{effectiveSlnPath}'...");
-        var buildPreflight = await runner.RunAsync(workingDir, $"build --no-restore \"{effectiveSlnPath}\"", cancellationToken);
+        var buildSubcommand = cleanPreflight.Success
+            ? "build --no-restore"
+            : "build --no-restore --no-incremental";
+        logger.Debug("Preflight", $"Running baseline 'dotnet {buildSubcommand}{configurationArg}' on '{effectiveSlnPath}'...");
+        var buildPreflight = await runner.RunAsync(workingDir, $"{buildSubcommand} \"{effectiveSlnPath}\"{configurationArg}", cancellationToken);
         if (!buildPreflight.Success)
         {
             logger.Debug("Preflight", "Baseline 'dotnet build' failed.");
-            throw new InvalidOperationException($"Initial 'dotnet build --no-restore' failed before any changes:{Environment.NewLine}{FormatError(buildPreflight)}");
+            throw new InvalidOperationException($"Initial 'dotnet {buildSubcommand}' failed before any changes:{Environment.NewLine}{FormatError(buildPreflight)}");
         }
         logger.Debug("Preflight", "Baseline 'dotnet build' succeeded.");
 
         // Preflight Check: tests (ensure baseline is green before modifying dependencies)
         if (!options.SkipTests && !options.DryRun)
         {
-            logger.Debug("Preflight", $"Running baseline 'dotnet test --no-build' on '{effectiveSlnPath}'...");
-            var testPreflight = await runner.RunAsync(workingDir, $"test --no-build \"{effectiveSlnPath}\"", cancellationToken);
+            logger.Debug("Preflight", $"Running baseline 'dotnet test --no-build{configurationArg}' on '{effectiveSlnPath}'...");
+            var testPreflight = await runner.RunAsync(workingDir, $"test --no-build \"{effectiveSlnPath}\"{configurationArg}", cancellationToken);
             if (!testPreflight.Success)
             {
                 logger.Debug("Preflight", "Baseline 'dotnet test' failed.");
@@ -364,7 +370,7 @@ public sealed class FixOrchestrator(
                         }
                     }
 
-                    var (valSuccess, valError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, cancellationToken, logger);
+                    var (valSuccess, valError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, options.Configuration, cancellationToken, logger);
                     if (valSuccess)
                     {
                         primarySucceeded = true;
@@ -482,7 +488,7 @@ public sealed class FixOrchestrator(
                                 }
                             }
 
-                            var (valSuccess, valError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, cancellationToken, logger);
+                            var (valSuccess, valError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, options.Configuration, cancellationToken, logger);
                             if (valSuccess)
                             {
                                 primarySucceeded = true;
@@ -551,7 +557,7 @@ public sealed class FixOrchestrator(
                                           FixStrategy.CpmPin;
 
                 logger.Debug("Fix", $"Validating Fallback Strategy ({pinStrategy}) for '{effectiveGroup.PackageId}'...");
-                var (pinSuccess, pinError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, cancellationToken, logger);
+                var (pinSuccess, pinError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, options.Configuration, cancellationToken, logger);
                 if (pinSuccess)
                 {
                     var modified = snapshotManager.GetModifiedFiles(relevantXmlFiles);
@@ -767,7 +773,7 @@ public sealed class FixOrchestrator(
         string packageId,
         bool skipTests,
         CancellationToken cancellationToken) =>
-        ValidateFixAsync(slnPath, packageId, skipTests, skipTestProjects: false, configFile: "", cancellationToken, null);
+        ValidateFixAsync(slnPath, packageId, skipTests, skipTestProjects: false, configFile: "", configuration: "Release", cancellationToken, null);
 
     public Task<(bool Success, string? ErrorMessage)> ValidateFixAsync(
         string slnPath,
@@ -775,7 +781,7 @@ public sealed class FixOrchestrator(
         bool skipTests,
         bool skipTestProjects,
         CancellationToken cancellationToken) =>
-        ValidateFixAsync(slnPath, packageId, skipTests, skipTestProjects, configFile: "", cancellationToken, null);
+        ValidateFixAsync(slnPath, packageId, skipTests, skipTestProjects, configFile: "", configuration: "Release", cancellationToken, null);
 
     public Task<(bool Success, string? ErrorMessage)> ValidateFixAsync(
         string slnPath,
@@ -784,7 +790,17 @@ public sealed class FixOrchestrator(
         bool skipTestProjects,
         string configFile,
         CancellationToken cancellationToken) =>
-        ValidateFixAsync(slnPath, packageId, skipTests, skipTestProjects, configFile, cancellationToken, null);
+        ValidateFixAsync(slnPath, packageId, skipTests, skipTestProjects, configFile, configuration: "Release", cancellationToken, null);
+
+    public Task<(bool Success, string? ErrorMessage)> ValidateFixAsync(
+        string slnPath,
+        string packageId,
+        bool skipTests,
+        bool skipTestProjects,
+        string configFile,
+        CancellationToken cancellationToken,
+        IAppLogger? logger) =>
+        ValidateFixAsync(slnPath, packageId, skipTests, skipTestProjects, configFile, configuration: "Release", cancellationToken, logger);
 
     public async Task<(bool Success, string? ErrorMessage)> ValidateFixAsync(
         string slnPath,
@@ -792,12 +808,14 @@ public sealed class FixOrchestrator(
         bool skipTests,
         bool skipTestProjects,
         string configFile,
+        string configuration,
         CancellationToken cancellationToken,
         IAppLogger? logger)
     {
         var log = logger ?? _logger ?? NullAppLogger.Instance;
         var workingDir = Path.GetDirectoryName(slnPath)!;
         var configArg = !string.IsNullOrWhiteSpace(configFile) ? $" --configfile \"{configFile}\"" : "";
+        var configurationArg = FormatConfigurationArg(configuration);
 
         log.Debug("Validate", $"Running validation 'dotnet restore' for '{packageId}'...");
         var restoreResult = await runner.RunAsync(workingDir, $"restore \"{slnPath}\"{configArg}", cancellationToken);
@@ -809,8 +827,8 @@ public sealed class FixOrchestrator(
         }
         log.Debug("Validate", "Validation 'dotnet restore' succeeded.");
 
-        log.Debug("Validate", $"Running validation 'dotnet build --no-restore' for '{packageId}'...");
-        var buildResult = await runner.RunAsync(workingDir, $"build --no-restore \"{slnPath}\"", cancellationToken);
+        log.Debug("Validate", $"Running validation 'dotnet build --no-restore{configurationArg}' for '{packageId}'...");
+        var buildResult = await runner.RunAsync(workingDir, $"build --no-restore \"{slnPath}\"{configurationArg}", cancellationToken);
         if (!buildResult.Success)
         {
             var err = $"dotnet build failed: {FormatError(buildResult)}";
@@ -821,8 +839,8 @@ public sealed class FixOrchestrator(
 
         if (!skipTests)
         {
-            log.Debug("Validate", $"Running validation 'dotnet test --no-build' for '{packageId}'...");
-            var testResult = await runner.RunAsync(workingDir, $"test --no-build \"{slnPath}\"", cancellationToken);
+            log.Debug("Validate", $"Running validation 'dotnet test --no-build{configurationArg}' for '{packageId}'...");
+            var testResult = await runner.RunAsync(workingDir, $"test --no-build \"{slnPath}\"{configurationArg}", cancellationToken);
             if (!testResult.Success)
             {
                 var err = $"dotnet test failed: {FormatError(testResult)}";
@@ -855,6 +873,17 @@ public sealed class FixOrchestrator(
 
         log.Debug("Validate", $"Fix validation passed for '{packageId}'.");
         return (true, null);
+    }
+
+    private static string FormatConfigurationArg(string? configuration)
+    {
+        if (string.IsNullOrWhiteSpace(configuration))
+        {
+            return string.Empty;
+        }
+
+        var trimmed = configuration.Trim();
+        return trimmed.Any(char.IsWhiteSpace) ? $" -c \"{trimmed}\"" : $" -c {trimmed}";
     }
 
     private static string FormatError(ProcessResult result)
