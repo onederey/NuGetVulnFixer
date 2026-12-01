@@ -84,11 +84,14 @@ public sealed class FixOrchestrator(
             }
         }
 
+        var workaroundState = new BuildWorkaroundState();
+
         // Preflight Check: clean (best-effort; may fail before initial restore)
         var configurationArg = FormatConfigurationArg(options.Configuration);
+        var initialMsbuildArgs = FormatMsBuildWorkaroundArgs(workaroundState.DisableStaticWebAssets);
         logger.Debug("Preflight", $"Starting baseline preflight checks (clean, restore, build, test; configuration: {options.Configuration})...");
-        logger.Debug("Preflight", $"Running baseline 'dotnet clean{configurationArg}' on '{effectiveSlnPath}'...");
-        var cleanPreflight = await runner.RunAsync(workingDir, $"clean \"{effectiveSlnPath}\"{configurationArg}", cancellationToken);
+        logger.Debug("Preflight", $"Running baseline 'dotnet clean{initialMsbuildArgs}{configurationArg}' on '{effectiveSlnPath}'...");
+        var cleanPreflight = await runner.RunAsync(workingDir, $"clean \"{effectiveSlnPath}\"{initialMsbuildArgs}{configurationArg}", cancellationToken);
         if (cleanPreflight.Success)
         {
             logger.Debug("Preflight", "Baseline 'dotnet clean' succeeded.");
@@ -96,6 +99,11 @@ public sealed class FixOrchestrator(
         else
         {
             logger.Debug("Preflight", $"Baseline 'dotnet clean' failed (continuing with restore and non-incremental build): {FormatError(cleanPreflight)}");
+            if (IsStaticWebAssetsHotReloadError(cleanPreflight))
+            {
+                workaroundState.DisableStaticWebAssets = true;
+                logger.Debug("Preflight", "Detected StaticWebAssets HotReload/JSModules endpoint error during clean; enabling -p:StaticWebAssetsEnabled=false for build and test.");
+            }
         }
 
         // Preflight Check: restore
@@ -110,25 +118,45 @@ public sealed class FixOrchestrator(
         logger.Debug("Preflight", "Baseline 'dotnet restore' succeeded.");
 
         // Preflight Check: build
-        var buildSubcommand = cleanPreflight.Success
-            ? "build --no-restore"
-            : "build --no-restore --no-incremental";
-        logger.Debug("Preflight", $"Running baseline 'dotnet {buildSubcommand}{configurationArg}' on '{effectiveSlnPath}'...");
-        var buildPreflight = await runner.RunAsync(workingDir, $"{buildSubcommand} \"{effectiveSlnPath}\"{configurationArg}", cancellationToken);
+        bool noIncrementalPreflight = !cleanPreflight.Success;
+        var buildPreflight = await RunBuildWithStaticWebAssetsFallbackAsync(
+            workingDir,
+            effectiveSlnPath,
+            noIncrementalPreflight,
+            configurationArg,
+            workaroundState,
+            stage: "Preflight",
+            contextLabel: "baseline",
+            logger,
+            cancellationToken);
         if (!buildPreflight.Success)
         {
             logger.Debug("Preflight", "Baseline 'dotnet build' failed.");
-            throw new InvalidOperationException($"Initial 'dotnet {buildSubcommand}' failed before any changes:{Environment.NewLine}{FormatError(buildPreflight)}");
+            var usedSubcommand = noIncrementalPreflight ? "build --no-restore --no-incremental" : "build --no-restore";
+            throw new InvalidOperationException($"Initial 'dotnet {usedSubcommand}' failed before any changes:{Environment.NewLine}{FormatError(buildPreflight)}");
         }
         logger.Debug("Preflight", "Baseline 'dotnet build' succeeded.");
 
         // Preflight Check: tests (ensure baseline is green before modifying dependencies)
         if (!options.SkipTests && !options.DryRun)
         {
-            logger.Debug("Preflight", $"Running baseline 'dotnet test --no-build{configurationArg}' on '{effectiveSlnPath}'...");
-            var testPreflight = await runner.RunAsync(workingDir, $"test --no-build \"{effectiveSlnPath}\"{configurationArg}", cancellationToken);
-            if (!testPreflight.Success)
+            var (testSuccess, testPreflight, rebuildFailure) = await RunTestWithStaticWebAssetsFallbackAsync(
+                workingDir,
+                effectiveSlnPath,
+                configurationArg,
+                workaroundState,
+                stage: "Preflight",
+                contextLabel: "baseline",
+                logger,
+                cancellationToken);
+            if (!testSuccess)
             {
+                if (rebuildFailure != null)
+                {
+                    logger.Debug("Preflight", "Baseline 'dotnet build' fallback during test failed.");
+                    throw new InvalidOperationException($"Initial 'dotnet build' failed before any changes:{Environment.NewLine}{FormatError(rebuildFailure)}");
+                }
+
                 logger.Debug("Preflight", "Baseline 'dotnet test' failed.");
                 throw new InvalidOperationException($"Initial 'dotnet test' failed before any changes. Please fix existing test failures first or run with --skip-tests:{Environment.NewLine}{FormatError(testPreflight)}");
             }
@@ -370,7 +398,7 @@ public sealed class FixOrchestrator(
                         }
                     }
 
-                    var (valSuccess, valError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, options.Configuration, cancellationToken, logger);
+                    var (valSuccess, valError) = await ValidateFixCoreAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, options.Configuration, workaroundState, cancellationToken, logger);
                     if (valSuccess)
                     {
                         primarySucceeded = true;
@@ -488,7 +516,7 @@ public sealed class FixOrchestrator(
                                 }
                             }
 
-                            var (valSuccess, valError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, options.Configuration, cancellationToken, logger);
+                            var (valSuccess, valError) = await ValidateFixCoreAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, options.Configuration, workaroundState, cancellationToken, logger);
                             if (valSuccess)
                             {
                                 primarySucceeded = true;
@@ -557,7 +585,7 @@ public sealed class FixOrchestrator(
                                           FixStrategy.CpmPin;
 
                 logger.Debug("Fix", $"Validating Fallback Strategy ({pinStrategy}) for '{effectiveGroup.PackageId}'...");
-                var (pinSuccess, pinError) = await ValidateFixAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, options.Configuration, cancellationToken, logger);
+                var (pinSuccess, pinError) = await ValidateFixCoreAsync(effectiveSlnPath, effectiveGroup.PackageId, options.SkipTests, options.SkipTestProjects, options.ConfigFile, options.Configuration, workaroundState, cancellationToken, logger);
                 if (pinSuccess)
                 {
                     var modified = snapshotManager.GetModifiedFiles(relevantXmlFiles);
@@ -802,13 +830,25 @@ public sealed class FixOrchestrator(
         IAppLogger? logger) =>
         ValidateFixAsync(slnPath, packageId, skipTests, skipTestProjects, configFile, configuration: "Release", cancellationToken, logger);
 
-    public async Task<(bool Success, string? ErrorMessage)> ValidateFixAsync(
+    public Task<(bool Success, string? ErrorMessage)> ValidateFixAsync(
         string slnPath,
         string packageId,
         bool skipTests,
         bool skipTestProjects,
         string configFile,
         string configuration,
+        CancellationToken cancellationToken,
+        IAppLogger? logger) =>
+        ValidateFixCoreAsync(slnPath, packageId, skipTests, skipTestProjects, configFile, configuration, new BuildWorkaroundState(), cancellationToken, logger);
+
+    private async Task<(bool Success, string? ErrorMessage)> ValidateFixCoreAsync(
+        string slnPath,
+        string packageId,
+        bool skipTests,
+        bool skipTestProjects,
+        string configFile,
+        string configuration,
+        BuildWorkaroundState workaroundState,
         CancellationToken cancellationToken,
         IAppLogger? logger)
     {
@@ -827,8 +867,16 @@ public sealed class FixOrchestrator(
         }
         log.Debug("Validate", "Validation 'dotnet restore' succeeded.");
 
-        log.Debug("Validate", $"Running validation 'dotnet build --no-restore{configurationArg}' for '{packageId}'...");
-        var buildResult = await runner.RunAsync(workingDir, $"build --no-restore \"{slnPath}\"{configurationArg}", cancellationToken);
+        var buildResult = await RunBuildWithStaticWebAssetsFallbackAsync(
+            workingDir,
+            slnPath,
+            noIncremental: false,
+            configurationArg,
+            workaroundState,
+            stage: "Validate",
+            contextLabel: $"for '{packageId}'",
+            log,
+            cancellationToken);
         if (!buildResult.Success)
         {
             var err = $"dotnet build failed: {FormatError(buildResult)}";
@@ -839,10 +887,24 @@ public sealed class FixOrchestrator(
 
         if (!skipTests)
         {
-            log.Debug("Validate", $"Running validation 'dotnet test --no-build{configurationArg}' for '{packageId}'...");
-            var testResult = await runner.RunAsync(workingDir, $"test --no-build \"{slnPath}\"{configurationArg}", cancellationToken);
-            if (!testResult.Success)
+            var (testSuccess, testResult, rebuildFailure) = await RunTestWithStaticWebAssetsFallbackAsync(
+                workingDir,
+                slnPath,
+                configurationArg,
+                workaroundState,
+                stage: "Validate",
+                contextLabel: $"for '{packageId}'",
+                log,
+                cancellationToken);
+            if (!testSuccess)
             {
+                if (rebuildFailure != null)
+                {
+                    var buildErr = $"dotnet build failed: {FormatError(rebuildFailure)}";
+                    log.Debug("Validate", buildErr);
+                    return (false, buildErr);
+                }
+
                 var err = $"dotnet test failed: {FormatError(testResult)}";
                 log.Debug("Validate", err);
                 return (false, err);
@@ -873,6 +935,102 @@ public sealed class FixOrchestrator(
 
         log.Debug("Validate", $"Fix validation passed for '{packageId}'.");
         return (true, null);
+    }
+
+    private async Task<ProcessResult> RunBuildWithStaticWebAssetsFallbackAsync(
+        string workingDir,
+        string slnPath,
+        bool noIncremental,
+        string configurationArg,
+        BuildWorkaroundState workaroundState,
+        string stage,
+        string contextLabel,
+        IAppLogger log,
+        CancellationToken cancellationToken)
+    {
+        var buildSubcommand = noIncremental
+            ? "build --no-restore --no-incremental"
+            : "build --no-restore";
+        var msbuildArgs = FormatMsBuildWorkaroundArgs(workaroundState.DisableStaticWebAssets);
+        log.Debug(stage, $"Running {contextLabel} 'dotnet {buildSubcommand}{msbuildArgs}{configurationArg}' on '{slnPath}'...");
+        var buildResult = await runner.RunAsync(workingDir, $"{buildSubcommand} \"{slnPath}\"{msbuildArgs}{configurationArg}", cancellationToken);
+
+        if (!buildResult.Success && !workaroundState.DisableStaticWebAssets && IsStaticWebAssetsHotReloadError(buildResult))
+        {
+            workaroundState.DisableStaticWebAssets = true;
+            var fallbackArgs = FormatMsBuildWorkaroundArgs(disableStaticWebAssets: true);
+            log.Debug(stage, $"Detected StaticWebAssets HotReload/JSModules endpoint error {contextLabel}; retrying non-incremental build with -p:StaticWebAssetsEnabled=false...");
+            buildResult = await runner.RunAsync(workingDir, $"build --no-restore --no-incremental \"{slnPath}\"{fallbackArgs}{configurationArg}", cancellationToken);
+        }
+
+        return buildResult;
+    }
+
+    private async Task<(bool Success, ProcessResult TestResult, ProcessResult? RebuildFailure)> RunTestWithStaticWebAssetsFallbackAsync(
+        string workingDir,
+        string slnPath,
+        string configurationArg,
+        BuildWorkaroundState workaroundState,
+        string stage,
+        string contextLabel,
+        IAppLogger log,
+        CancellationToken cancellationToken)
+    {
+        var msbuildArgs = FormatMsBuildWorkaroundArgs(workaroundState.DisableStaticWebAssets);
+        log.Debug(stage, $"Running {contextLabel} 'dotnet test --no-build{msbuildArgs}{configurationArg}' on '{slnPath}'...");
+        var testResult = await runner.RunAsync(workingDir, $"test --no-build \"{slnPath}\"{msbuildArgs}{configurationArg}", cancellationToken);
+
+        if (!testResult.Success && !workaroundState.DisableStaticWebAssets && IsStaticWebAssetsHotReloadError(testResult))
+        {
+            workaroundState.DisableStaticWebAssets = true;
+            var fallbackArgs = FormatMsBuildWorkaroundArgs(disableStaticWebAssets: true);
+            log.Debug(stage, $"Detected StaticWebAssets HotReload/JSModules endpoint error during test {contextLabel}; rebuilding with -p:StaticWebAssetsEnabled=false and retrying test...");
+            var rebuildResult = await runner.RunAsync(workingDir, $"build --no-restore --no-incremental \"{slnPath}\"{fallbackArgs}{configurationArg}", cancellationToken);
+            if (!rebuildResult.Success)
+            {
+                return (false, testResult, rebuildResult);
+            }
+
+            testResult = await runner.RunAsync(workingDir, $"test --no-build \"{slnPath}\"{fallbackArgs}{configurationArg}", cancellationToken);
+        }
+
+        return (testResult.Success, testResult, null);
+    }
+
+    /// <summary>
+    /// Detects .NET SDK StaticWebAssets JSModules / BlazorWeb.HotReload endpoint errors
+    /// (e.g. dotnet/sdk#56656 and dotnet/aspnetcore#70014 in .NET 11 SDK).
+    /// </summary>
+    public static bool IsStaticWebAssetsHotReloadError(ProcessResult result)
+    {
+        var combined = string.Concat(result.StandardError, "\n", result.StandardOutput);
+        if (string.IsNullOrWhiteSpace(combined))
+        {
+            return false;
+        }
+
+        if (combined.Contains("The following scoped css bundles do not have matching endpoints", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        bool mentionsHotReloadAsset =
+            combined.Contains("Microsoft.NET.Sdk.BlazorWeb.HotReload", StringComparison.OrdinalIgnoreCase) ||
+            combined.Contains("Microsoft.NET.Sdk.BlazorWeb.DotNetWatch", StringComparison.OrdinalIgnoreCase);
+
+        return mentionsHotReloadAsset && (
+            combined.Contains("matching endpoints", StringComparison.OrdinalIgnoreCase) ||
+            combined.Contains("Conflicting assets with the same target path", StringComparison.OrdinalIgnoreCase));
+    }
+
+    internal static string FormatMsBuildWorkaroundArgs(bool disableStaticWebAssets) =>
+        disableStaticWebAssets
+            ? " -p:EnableHotReloadInRuntimeConfigDevFile=false -p:StaticWebAssetsEnabled=false"
+            : " -p:EnableHotReloadInRuntimeConfigDevFile=false";
+
+    private sealed class BuildWorkaroundState
+    {
+        public bool DisableStaticWebAssets { get; set; }
     }
 
     private static string FormatConfigurationArg(string? configuration)

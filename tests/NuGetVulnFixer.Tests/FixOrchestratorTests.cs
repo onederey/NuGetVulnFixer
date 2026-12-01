@@ -667,13 +667,18 @@ public class FixOrchestratorTests
 
             Assert.Equal(8, runnerDefault.ExecutedCommands.Count);
             Assert.EndsWith(" -c Release", runnerDefault.ExecutedCommands[0]); // preflight clean
+            Assert.Contains("-p:EnableHotReloadInRuntimeConfigDevFile=false", runnerDefault.ExecutedCommands[0]);
             Assert.DoesNotContain("-c ", runnerDefault.ExecutedCommands[1]);   // preflight restore
             Assert.EndsWith(" -c Release", runnerDefault.ExecutedCommands[2]); // preflight build
+            Assert.Contains("-p:EnableHotReloadInRuntimeConfigDevFile=false", runnerDefault.ExecutedCommands[2]);
             Assert.EndsWith(" -c Release", runnerDefault.ExecutedCommands[3]); // preflight test
+            Assert.Contains("-p:EnableHotReloadInRuntimeConfigDevFile=false", runnerDefault.ExecutedCommands[3]);
             Assert.StartsWith("list ", runnerDefault.ExecutedCommands[4]);     // outdated list
             Assert.DoesNotContain("-c ", runnerDefault.ExecutedCommands[5]);   // validate restore
             Assert.EndsWith(" -c Release", runnerDefault.ExecutedCommands[6]); // validate build
+            Assert.Contains("-p:EnableHotReloadInRuntimeConfigDevFile=false", runnerDefault.ExecutedCommands[6]);
             Assert.EndsWith(" -c Release", runnerDefault.ExecutedCommands[7]); // validate test
+            Assert.Contains("-p:EnableHotReloadInRuntimeConfigDevFile=false", runnerDefault.ExecutedCommands[7]);
 
             // Verify explicit Debug configuration override
             File.WriteAllText(projPath, "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"PkgA\" Version=\"1.0.0\" /></ItemGroup></Project>");
@@ -697,10 +702,234 @@ public class FixOrchestratorTests
             Assert.EndsWith(" -c Debug", runnerDebug.ExecutedCommands[0]); // clean
             Assert.EndsWith(" -c Debug", runnerDebug.ExecutedCommands[2]); // build
             Assert.EndsWith(" -c Debug", runnerDebug.ExecutedCommands[3]); // test
+            Assert.Contains("-p:EnableHotReloadInRuntimeConfigDevFile=false", runnerDebug.ExecutedCommands[0]);
+            Assert.Contains("-p:EnableHotReloadInRuntimeConfigDevFile=false", runnerDebug.ExecutedCommands[2]);
+            Assert.Contains("-p:EnableHotReloadInRuntimeConfigDevFile=false", runnerDebug.ExecutedCommands[3]);
+            Assert.DoesNotContain("-p:StaticWebAssetsEnabled=false", runnerDebug.ExecutedCommands[2]);
         }
         finally
         {
             if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
         }
+    }
+
+    [Fact]
+    public async Task PreflightBuild_StaticWebAssetsHotReloadError_RetriesWithStaticWebAssetsDisabled_AndPersistsToValidation()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "FixOrchSwaPreflight_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var slnPath = Path.Combine(tempDir, "Test.sln");
+            File.WriteAllText(slnPath, "");
+            var projPath = Path.Combine(tempDir, "App.csproj");
+            File.WriteAllText(projPath, "<Project Sdk=\"Microsoft.NET.Sdk.Web\"><ItemGroup><PackageReference Include=\"PkgA\" Version=\"1.0.0\" /></ItemGroup></Project>");
+
+            var runner = new TestDotnetRunner();
+            runner.EnqueueSuccess(); // 0: preflight clean
+            runner.EnqueueSuccess(); // 1: preflight restore
+            runner.EnqueueFailure("C:\\Program Files\\dotnet\\sdk\\11.0.100\\Sdks\\Microsoft.NET.Sdk.StaticWebAssets\\targets\\Microsoft.NET.Sdk.StaticWebAssets.JSModules.targets(233,3): error : The following scoped css bundles do not have matching endpoints: _framework/Microsoft.NET.Sdk.BlazorWeb.HotReload#[.{fingerprint}]!.lib.module.js [App.csproj]"); // 2: preflight build fails
+            runner.EnqueueSuccess(); // 3: preflight fallback build (--no-incremental -p:StaticWebAssetsEnabled=false)
+            runner.EnqueueSuccess(); // 4: preflight test (inherits -p:StaticWebAssetsEnabled=false)
+            runner.EnqueueSuccess(); // 5: outdated package list
+            runner.EnqueueSuccess(); // 6: validate restore
+            runner.EnqueueSuccess(); // 7: validate build (inherits -p:StaticWebAssetsEnabled=false)
+            runner.EnqueueSuccess(); // 8: validate test (inherits -p:StaticWebAssetsEnabled=false)
+
+            var pkgClient = new TestNuGetPackageClient();
+            pkgClient.PackageVersions["PkgA"] = new List<NuGetVersion> { NuGetVersion.Parse("1.0.0"), NuGetVersion.Parse("1.0.5") };
+
+            var scanJson = @"{ ""projects"": [ { ""path"": """ + projPath.Replace('\\', '/') + @""", ""frameworks"": [ { ""framework"": ""net10.0"", ""topLevelPackages"": [ { ""id"": ""PkgA"", ""resolvedVersion"": ""1.0.0"", ""vulnerabilities"": [ { ""severity"": ""High"", ""advisoryurl"": ""https://github.com/advisories/GHSA-1111"" } ] } ] } ] } ] }";
+            var scannerRunner = new TestDotnetRunner();
+            scannerRunner.Enqueue(_ => new ProcessResult(0, scanJson, ""));
+            scannerRunner.Enqueue(_ => new ProcessResult(0, "{\"projects\":[]}", ""));
+
+            var orchestrator = new FixOrchestrator(
+                runner,
+                new VulnerabilityScanner(scannerRunner),
+                new NuGetVersionResolver(pkgClient),
+                new DependencyGraph(pkgClient),
+                new XmlProjectPatcher());
+
+            var summary = await orchestrator.RunAsync(new CliOptions(slnPath, DryRun: false, SkipTests: false));
+
+            Assert.Single(summary.Results);
+            Assert.Equal(FixStatus.Fixed, summary.Results[0].Status);
+            Assert.Equal(9, runner.ExecutedCommands.Count);
+
+            // Initial build only had EnableHotReloadInRuntimeConfigDevFile=false
+            Assert.Contains("-p:EnableHotReloadInRuntimeConfigDevFile=false", runner.ExecutedCommands[2]);
+            Assert.DoesNotContain("-p:StaticWebAssetsEnabled=false", runner.ExecutedCommands[2]);
+
+            // Fallback preflight build retried non-incrementally with StaticWebAssetsEnabled=false
+            Assert.StartsWith("build --no-restore --no-incremental ", runner.ExecutedCommands[3]);
+            Assert.Contains("-p:EnableHotReloadInRuntimeConfigDevFile=false -p:StaticWebAssetsEnabled=false", runner.ExecutedCommands[3]);
+
+            // Preflight test and validation build/test kept StaticWebAssetsEnabled=false active
+            Assert.Contains("-p:StaticWebAssetsEnabled=false", runner.ExecutedCommands[4]);
+            Assert.Contains("-p:StaticWebAssetsEnabled=false", runner.ExecutedCommands[7]);
+            Assert.Contains("-p:StaticWebAssetsEnabled=false", runner.ExecutedCommands[8]);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ValidationBuild_StaticWebAssetsHotReloadError_RetriesWithStaticWebAssetsDisabled()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "FixOrchSwaValidate_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var slnPath = Path.Combine(tempDir, "Test.sln");
+            File.WriteAllText(slnPath, "");
+            var projPath = Path.Combine(tempDir, "App.csproj");
+            File.WriteAllText(projPath, "<Project Sdk=\"Microsoft.NET.Sdk.Web\"><ItemGroup><PackageReference Include=\"PkgA\" Version=\"1.0.0\" /></ItemGroup></Project>");
+
+            var runner = new TestDotnetRunner();
+            runner.EnqueueSuccess(); // 0: preflight clean
+            runner.EnqueueSuccess(); // 1: preflight restore
+            runner.EnqueueSuccess(); // 2: preflight build
+            runner.EnqueueSuccess(); // 3: preflight test
+            runner.EnqueueSuccess(); // 4: outdated list
+            runner.EnqueueSuccess(); // 5: validate restore
+            runner.EnqueueFailure("error : Conflicting assets with the same target path '_framework/Microsoft.NET.Sdk.BlazorWeb.HotReload.BrowserTools.Config.js'"); // 6: validate build fails
+            runner.EnqueueSuccess(); // 7: validate fallback build (--no-incremental -p:StaticWebAssetsEnabled=false)
+            runner.EnqueueSuccess(); // 8: validate test (-p:StaticWebAssetsEnabled=false)
+
+            var pkgClient = new TestNuGetPackageClient();
+            pkgClient.PackageVersions["PkgA"] = new List<NuGetVersion> { NuGetVersion.Parse("1.0.0"), NuGetVersion.Parse("1.0.5") };
+
+            var scanJson = @"{ ""projects"": [ { ""path"": """ + projPath.Replace('\\', '/') + @""", ""frameworks"": [ { ""framework"": ""net10.0"", ""topLevelPackages"": [ { ""id"": ""PkgA"", ""resolvedVersion"": ""1.0.0"", ""vulnerabilities"": [ { ""severity"": ""High"", ""advisoryurl"": ""https://github.com/advisories/GHSA-2222"" } ] } ] } ] } ] }";
+            var scannerRunner = new TestDotnetRunner();
+            scannerRunner.Enqueue(_ => new ProcessResult(0, scanJson, ""));
+            scannerRunner.Enqueue(_ => new ProcessResult(0, "{\"projects\":[]}", ""));
+
+            var orchestrator = new FixOrchestrator(
+                runner,
+                new VulnerabilityScanner(scannerRunner),
+                new NuGetVersionResolver(pkgClient),
+                new DependencyGraph(pkgClient),
+                new XmlProjectPatcher());
+
+            var summary = await orchestrator.RunAsync(new CliOptions(slnPath, DryRun: false, SkipTests: false));
+
+            Assert.Single(summary.Results);
+            Assert.Equal(FixStatus.Fixed, summary.Results[0].Status);
+            Assert.Equal(9, runner.ExecutedCommands.Count);
+            Assert.DoesNotContain("-p:StaticWebAssetsEnabled=false", runner.ExecutedCommands[6]);
+            Assert.StartsWith("build --no-restore --no-incremental ", runner.ExecutedCommands[7]);
+            Assert.Contains("-p:StaticWebAssetsEnabled=false", runner.ExecutedCommands[7]);
+            Assert.Contains("-p:StaticWebAssetsEnabled=false", runner.ExecutedCommands[8]);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task PreflightBuild_UnrelatedError_DoesNotTriggerStaticWebAssetsFallback()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "FixOrchNoFallback_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var slnPath = Path.Combine(tempDir, "Test.sln");
+            File.WriteAllText(slnPath, "");
+
+            var runner = new TestDotnetRunner();
+            runner.EnqueueSuccess(); // clean
+            runner.EnqueueSuccess(); // restore
+            runner.EnqueueFailure("error CS0246: The type or namespace name 'Missing' could not be found"); // build
+
+            var scanner = new VulnerabilityScanner(new TestDotnetRunner());
+            var feedClient = new TestNuGetPackageClient();
+            var orchestrator = new FixOrchestrator(runner, scanner, new NuGetVersionResolver(feedClient), new DependencyGraph(feedClient), new XmlProjectPatcher());
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                orchestrator.RunAsync(new CliOptions(slnPath, DryRun: false, SkipTests: true)));
+
+            Assert.Contains("CS0246", ex.Message);
+            Assert.Equal(3, runner.ExecutedCommands.Count);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ValidationTest_StaticWebAssetsHotReloadError_RebuildsAndRetriesTestWithStaticWebAssetsDisabled()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "FixOrchSwaTestFallback_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            var slnPath = Path.Combine(tempDir, "Test.sln");
+            File.WriteAllText(slnPath, "");
+            var projPath = Path.Combine(tempDir, "App.csproj");
+            File.WriteAllText(projPath, "<Project Sdk=\"Microsoft.NET.Sdk.Web\"><ItemGroup><PackageReference Include=\"PkgA\" Version=\"1.0.0\" /></ItemGroup></Project>");
+
+            var runner = new TestDotnetRunner();
+            runner.EnqueueSuccess(); // 0: preflight clean
+            runner.EnqueueSuccess(); // 1: preflight restore
+            runner.EnqueueSuccess(); // 2: preflight build
+            runner.EnqueueSuccess(); // 3: preflight test
+            runner.EnqueueSuccess(); // 4: outdated list
+            runner.EnqueueSuccess(); // 5: validate restore
+            runner.EnqueueSuccess(); // 6: validate build
+            runner.EnqueueFailure("error : The following scoped css bundles do not have matching endpoints: _framework/Microsoft.NET.Sdk.BlazorWeb.HotReload#[.{fingerprint}]!.lib.module.js"); // 7: validate test fails
+            runner.EnqueueSuccess(); // 8: fallback rebuild (--no-incremental -p:StaticWebAssetsEnabled=false)
+            runner.EnqueueSuccess(); // 9: fallback retry test (-p:StaticWebAssetsEnabled=false)
+
+            var pkgClient = new TestNuGetPackageClient();
+            pkgClient.PackageVersions["PkgA"] = new List<NuGetVersion> { NuGetVersion.Parse("1.0.0"), NuGetVersion.Parse("1.0.5") };
+
+            var scanJson = @"{ ""projects"": [ { ""path"": """ + projPath.Replace('\\', '/') + @""", ""frameworks"": [ { ""framework"": ""net10.0"", ""topLevelPackages"": [ { ""id"": ""PkgA"", ""resolvedVersion"": ""1.0.0"", ""vulnerabilities"": [ { ""severity"": ""High"", ""advisoryurl"": ""https://github.com/advisories/GHSA-3333"" } ] } ] } ] } ] }";
+            var scannerRunner = new TestDotnetRunner();
+            scannerRunner.Enqueue(_ => new ProcessResult(0, scanJson, ""));
+            scannerRunner.Enqueue(_ => new ProcessResult(0, "{\"projects\":[]}", ""));
+
+            var orchestrator = new FixOrchestrator(
+                runner,
+                new VulnerabilityScanner(scannerRunner),
+                new NuGetVersionResolver(pkgClient),
+                new DependencyGraph(pkgClient),
+                new XmlProjectPatcher());
+
+            var summary = await orchestrator.RunAsync(new CliOptions(slnPath, DryRun: false, SkipTests: false));
+
+            Assert.Single(summary.Results);
+            Assert.Equal(FixStatus.Fixed, summary.Results[0].Status);
+            Assert.Equal(10, runner.ExecutedCommands.Count);
+            Assert.StartsWith("build --no-restore --no-incremental ", runner.ExecutedCommands[8]);
+            Assert.Contains("-p:StaticWebAssetsEnabled=false", runner.ExecutedCommands[8]);
+            Assert.StartsWith("test --no-build ", runner.ExecutedCommands[9]);
+            Assert.Contains("-p:StaticWebAssetsEnabled=false", runner.ExecutedCommands[9]);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("error : The following scoped css bundles do not have matching endpoints: _framework/Microsoft.NET.Sdk.BlazorWeb.HotReload#[.{fingerprint}]!.lib.module.js", true)]
+    [InlineData("error : Conflicting assets with the same target path '_framework/Microsoft.NET.Sdk.BlazorWeb.HotReload.BrowserTools.Config.js'", true)]
+    [InlineData("error : The following JS module files do not have matching endpoints: _framework/Microsoft.NET.Sdk.BlazorWeb.DotNetWatch#[.{fingerprint}]!.lib.module.js", true)]
+    [InlineData("error CS0246: The type or namespace name 'Foo' could not be found", false)]
+    [InlineData("error : Conflicting assets with the same target path 'wwwroot/css/app.css'", false)]
+    [InlineData("error NU1107: Version conflict detected for Newtonsoft.Json", false)]
+    public void IsStaticWebAssetsHotReloadError_ClassifiesExpectedErrors(string stderr, bool expected)
+    {
+        var result = new ProcessResult(1, "", stderr);
+        Assert.Equal(expected, FixOrchestrator.IsStaticWebAssetsHotReloadError(result));
     }
 }
